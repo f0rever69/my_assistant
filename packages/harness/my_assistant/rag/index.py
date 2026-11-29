@@ -14,7 +14,6 @@ from pathlib import Path
 from my_assistant.config.workspace import Workspace
 from my_assistant.sandbox.workspace_search import (
     _SKIPPED_DIRS,
-    _quote_fts_term,
     _split_terms,
 )
 
@@ -25,7 +24,9 @@ from .documents import (
     extract_passages,
     read_source,
     source_path,
+    starts_with_qualification,
 )
+from .retrieval import Relevance, SearchTerms, query_variants
 
 MAX_DOCUMENTS = 500
 MAX_ENTRIES = 10_000
@@ -82,6 +83,11 @@ class KnowledgeIndex:
                 CREATE VIRTUAL TABLE IF NOT EXISTS passages USING fts5(
                     chunk_id UNINDEXED, path UNINDEXED, location UNINDEXED, text UNINDEXED,
                     title_terms, words, cjk_grams
+                );
+                CREATE TABLE IF NOT EXISTS passage_order (
+                    path TEXT NOT NULL, ordinal INTEGER NOT NULL, chunk_id TEXT UNIQUE NOT NULL,
+                    passage_rowid INTEGER NOT NULL, section INTEGER NOT NULL, block INTEGER NOT NULL,
+                    PRIMARY KEY (path, ordinal)
                 );
             """)
         except Exception:
@@ -153,7 +159,7 @@ class KnowledgeIndex:
                             for ordinal, passage in enumerate(passages):
                                 chunk_id = passage_id(relative, version, ordinal)
                                 words, grams = _split_terms(passage.text)
-                                db.execute(
+                                row = db.execute(
                                     "INSERT INTO passages VALUES (?, ?, ?, ?, ?, ?, ?)",
                                     (
                                         chunk_id,
@@ -163,6 +169,17 @@ class KnowledgeIndex:
                                         title,
                                         " ".join(words),
                                         " ".join(grams),
+                                    ),
+                                )
+                                db.execute(
+                                    "INSERT INTO passage_order VALUES (?, ?, ?, ?, ?, ?)",
+                                    (
+                                        relative,
+                                        ordinal,
+                                        chunk_id,
+                                        row.lastrowid,
+                                        passage.section,
+                                        passage.block,
                                     ),
                                 )
                             db.execute(
@@ -211,6 +228,7 @@ class KnowledgeIndex:
 
     @staticmethod
     def _remove(db: sqlite3.Connection, relative: str) -> None:
+        db.execute("DELETE FROM passage_order WHERE path = ?", (relative,))
         db.execute("DELETE FROM passages WHERE path = ?", (relative,))
         db.execute("DELETE FROM documents WHERE path = ?", (relative,))
 
@@ -237,8 +255,30 @@ class KnowledgeIndex:
             return int(self._catalog(db).get("revision", "0"))
 
     def search(
-        self, question: str, *, variants: tuple[str, ...] = (), limit: int = 12
+        self,
+        question: str,
+        *,
+        variants: tuple[str, ...] = (),
+        limit: int = 12,
     ) -> tuple[int, list[Hit]]:
+        revision, hits, _ = self._search(
+            question, variants, limit, include_adjacent=False
+        )
+        return revision, hits
+
+    def search_for_answer(
+        self, question: str, *, variants: tuple[str, ...] = ()
+    ) -> tuple[int, list[Hit], dict[str, list[Hit]]]:
+        return self._search(question, variants, 8, include_adjacent=True)
+
+    def _search(
+        self,
+        question: str,
+        variants: tuple[str, ...],
+        limit: int,
+        *,
+        include_adjacent: bool,
+    ) -> tuple[int, list[Hit], dict[str, list[Hit]]]:
         if not 1 <= limit <= 40:
             raise ValueError("Search limit must be between 1 and 40")
         workspace = self.current_workspace()
@@ -247,33 +287,128 @@ class KnowledgeIndex:
             revision = int(self._catalog(db).get("revision", "0"))
             if revision == 0:
                 raise ValueError("Build the knowledge base index first")
-            ranks = defaultdict(float)
-            hits = {}
-            versions = {}
-            for query in list(dict.fromkeys((question, *variants)))[:5]:
-                words, grams = _split_terms(query[:500])
-                terms = list(dict.fromkeys((*words[:20], *grams[:30])))
-                if not terms:
-                    continue
-                match = " OR ".join(map(_quote_fts_term, terms))
-                rows = db.execute(
-                    """
-                    SELECT p.chunk_id, p.path, d.version, p.location, p.text
-                    FROM passages p JOIN documents d ON p.path = d.path
-                    WHERE passages MATCH ? AND d.extractor = ?
-                    ORDER BY bm25(passages, 0, 0, 0, 0, 3, 1, 0.25), p.chunk_id
-                    LIMIT ?
-                """,
-                    (match, EXTRACTOR_VERSION, limit * 4),
+            if db.execute(
+                "SELECT 1 FROM documents WHERE extractor != ? LIMIT 1",
+                (EXTRACTOR_VERSION,),
+            ).fetchone():
+                raise ValueError(
+                    "Knowledge base uses older chunks. Run kb index to refresh it."
                 )
-                for rank, row in enumerate(rows, 1):
-                    hit = Hit(*row)
-                    if hit.path not in versions:
-                        versions[hit.path] = self._current_version(workspace, hit.path)
-                    if versions[hit.path] == hit.version:
-                        ranks[hit.chunk_id] += 1 / (60 + rank)
-                        hits[hit.chunk_id] = hit
-            return revision, [
+            ranks = defaultdict(float)
+            hits: dict[str, Hit] = {}
+            best: dict[str, Relevance] = {}
+            versions: dict[str, str | None] = {}
+            for query in query_variants(question, variants):
+                candidates = self._rank_query(db, workspace, query, limit, versions)
+                for rank, (hit, relevance) in enumerate(candidates, 1):
+                    ranks[hit.chunk_id] += 1 / (60 + rank)
+                    hits[hit.chunk_id] = hit
+                    best[hit.chunk_id] = max(
+                        best.get(hit.chunk_id, relevance), relevance
+                    )
+            selected = [
                 hits[key]
-                for key in sorted(hits, key=lambda key: (-ranks[key], key))[:limit]
+                for key in sorted(
+                    hits, key=lambda key: (best[key], ranks[key], key), reverse=True
+                )[:limit]
             ]
+            if include_adjacent:
+                selected, related = self._with_adjacent(db, selected, limit)
+                return revision, selected, related
+            return revision, selected, {}
+
+    @staticmethod
+    def _with_adjacent(
+        db: sqlite3.Connection, hits: list[Hit], limit: int
+    ) -> tuple[list[Hit], dict[str, list[Hit]]]:
+        # Reserve no more than two slots, so direct results retain most of the budget.
+        context_slots = min(2, limit - 1)
+        direct_limit = limit - context_slots
+        ranked = {hit.chunk_id: hit for hit in hits}
+        direct_ids = {hit.chunk_id for hit in hits[:direct_limit]}
+        additions: dict[str, Hit] = {}
+        related_ids: dict[str, set[str]] = defaultdict(set)
+        for rank, anchor in enumerate(hits):
+            rows = db.execute(
+                """
+                SELECT p.chunk_id, p.path, p.location, p.text,
+                       neighbor.ordinal > anchor.ordinal, neighbor.block = anchor.block
+                FROM passage_order anchor
+                JOIN passage_order neighbor ON neighbor.path = anchor.path
+                    AND neighbor.section = anchor.section
+                    AND neighbor.ordinal IN (anchor.ordinal - 1, anchor.ordinal + 1)
+                JOIN passages p ON p.rowid = neighbor.passage_rowid
+                WHERE anchor.chunk_id = ?
+                ORDER BY neighbor.ordinal
+                """,
+                (anchor.chunk_id,),
+            )
+            for chunk_id, path, location, text, follows, same_block in rows:
+                if not (
+                    same_block
+                    or starts_with_qualification(text if follows else anchor.text)
+                ):
+                    continue
+                if (
+                    rank < direct_limit
+                    and chunk_id not in direct_ids
+                    and chunk_id not in additions
+                    and len(additions) < context_slots
+                ):
+                    additions[chunk_id] = ranked.get(chunk_id) or Hit(
+                        chunk_id, path, anchor.version, location, text
+                    )
+                related_ids[anchor.chunk_id].add(chunk_id)
+                related_ids[chunk_id].add(anchor.chunk_id)
+        primary = [hit for hit in hits if hit.chunk_id not in additions]
+        selected = primary[: limit - len(additions)] + list(additions.values())
+        related = {
+            hit.chunk_id: [
+                neighbor
+                for neighbor in selected
+                if neighbor.chunk_id in related_ids[hit.chunk_id]
+            ]
+            for hit in selected
+            if hit.chunk_id in related_ids
+        }
+        return selected, related
+
+    def _rank_query(
+        self,
+        db: sqlite3.Connection,
+        workspace: Workspace,
+        query: SearchTerms,
+        limit: int,
+        versions: dict[str, str | None],
+    ) -> list[tuple[Hit, Relevance]]:
+        candidates: dict[str, tuple[Hit, Relevance, int, int]] = {}
+        for pass_number, match in enumerate(query.expressions()):
+            rows = db.execute(
+                """
+                SELECT p.chunk_id, p.path, d.version, p.location, p.text, p.words
+                FROM passages p JOIN documents d ON p.path = d.path
+                WHERE passages MATCH ? AND d.extractor = ?
+                ORDER BY bm25(passages, 0, 0, 0, 0, 3, 1, 0.25), p.chunk_id
+                LIMIT ?
+                """,
+                (match, EXTRACTOR_VERSION, limit * 4),
+            )
+            for rank, row in enumerate(rows):
+                hit = Hit(*row[:5])
+                if hit.chunk_id in candidates:
+                    continue
+                relevance = query.relevance(hit.text, row[5], hit.path)
+                if relevance is None:
+                    continue
+                if hit.path not in versions:
+                    versions[hit.path] = self._current_version(workspace, hit.path)
+                if versions[hit.path] == hit.version:
+                    candidates[hit.chunk_id] = (hit, relevance, pass_number, rank)
+            if len(candidates) >= limit:
+                break
+        ranked = sorted(
+            candidates.values(),
+            key=lambda item: (item[1], -item[2], -item[3]),
+            reverse=True,
+        )
+        return [(hit, relevance) for hit, relevance, _, _ in ranked[:limit]]

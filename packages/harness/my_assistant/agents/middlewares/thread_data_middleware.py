@@ -10,6 +10,7 @@ from langgraph.runtime import Runtime
 
 from my_assistant.agents.thread_state import ThreadDataState
 from my_assistant.config.paths import Paths, get_paths
+from my_assistant.constants import WORKSPACE_WEB_READ_METADATA_KEY
 from my_assistant.runtime.user_context import resolve_runtime_user_id
 
 logger = logging.getLogger(__name__)
@@ -150,6 +151,11 @@ class ThreadDataMiddleware(AgentMiddleware[ThreadDataMiddlewareState]):
         if context.get("workspace") is not None and workspace is None:
             raise PermissionError("Workspace is unavailable; no tool was executed")
         thread_id = context.get("thread_id")
+        metadata = getattr(getattr(request, "tool", None), "metadata", None) or {}
+        if metadata.get(WORKSPACE_WEB_READ_METADATA_KEY) and (
+            workspace is None or not workspace.network_enabled or not thread_id
+        ):
+            raise PermissionError("Web access requires a thread in a Workspace with network reading enabled")
         if thread_id:
             get_workspace_registry(resolve_runtime_user_id(runtime)).check(thread_id, runtime.state, workspace)
 

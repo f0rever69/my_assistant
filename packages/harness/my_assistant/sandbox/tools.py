@@ -2685,7 +2685,7 @@ def _effective_write_file_max_bytes() -> int:
         return _WRITE_FILE_CONTENT_MAX_BYTES
 
 
-def _file_transaction_store(runtime: Runtime, tool_name: str, path: str) -> tuple[FileTransactionStore, str, str]:
+def _file_transaction_store(runtime: Runtime, tool_name: str, path: str, *, sandbox: Sandbox | None = None) -> tuple[FileTransactionStore, str, str]:
     thread_id = _resolve_runtime_thread_id(runtime)
     if thread_id is None:
         raise SandboxRuntimeError("Thread ID is required for transactional file writes")
@@ -2709,7 +2709,9 @@ def _file_transaction_store(runtime: Runtime, tool_name: str, path: str) -> tupl
     if workspace is None:
         thread_data = get_thread_data(runtime)
         workspace = thread_data.get("workspace_policy") if isinstance(thread_data, dict) else None
-    return FileTransactionStore(root, thread_id, workspace=workspace), operation_id, tool_call_id
+    return FileTransactionStore(
+        root, thread_id, workspace=workspace, user_id=resolve_runtime_user_id(runtime), sandbox=sandbox
+    ), operation_id, tool_call_id
 
 
 def _resume_existing_file_transaction(store: FileTransactionStore, operation_id: str, sandbox: Sandbox, path: str) -> str | None:
@@ -2724,6 +2726,8 @@ def _resume_existing_file_transaction(store: FileTransactionStore, operation_id:
         return existing.result
     if existing.status == PREPARED:
         existing = store.continue_prepared(existing)
+        if existing.status != APPLIED:
+            raise FileTransactionConflict(existing.error or f"File transaction {operation_id} did not apply")
         marker = getattr(sandbox, "mark_agent_written", None)
         if callable(marker):
             marker(path)
@@ -2736,6 +2740,54 @@ def _resume_existing_file_transaction(store: FileTransactionStore, operation_id:
     if existing.status in {ROLLED_BACK, ABANDONED}:
         raise FileTransactionConflict(f"File transaction {operation_id} was {existing.status.lower()} by the user")
     return existing.result
+
+
+def _transactional_docker_write(
+    runtime: Runtime,
+    sandbox: Sandbox,
+    path: str,
+    content: str,
+    *,
+    append: bool = False,
+    replacement: tuple[str, bool] | None = None,
+) -> str:
+    tool_name = "str_replace" if replacement is not None else "write_file"
+    store, operation_id, tool_call_id = _file_transaction_store(runtime, tool_name, path, sandbox=sandbox)
+    scope = store.docker_scope(path)
+    previous = store.get(operation_id)
+    if previous is not None:
+        if (previous.target_path, previous.docker_scope, previous.tool_name) != (path, scope, tool_name):
+            raise FileTransactionConflict("Tool call already belongs to a different file write")
+        return _resume_existing_file_transaction(store, operation_id, sandbox, path)
+
+    before = store.read_docker_file(path, scope)
+    if replacement is None:
+        expected = ((before or b"") if append else b"") + content.encode("utf-8")
+    else:
+        old, replace_all = replacement
+        current = (before or b"").decode("utf-8")
+        if not old:
+            return "OK"
+        if old not in current:
+            return f"Error: String to replace not found in file: {path}"
+        expected = current.replace(old, content, -1 if replace_all else 1).encode("utf-8")
+    if len(expected) > 32 * 1024 * 1024:
+        raise ValueError("Docker write exceeds the transaction size limit (32 MiB)")
+    transaction = store.prepare(
+        operation_id=operation_id, tool_call_id=tool_call_id, tool_name=tool_name,
+        display_path=path, target_path=path, pre_content=before, expected_content=expected,
+        staged_path=None, docker_scope=scope,
+    )
+    transaction = store.continue_prepared(transaction)
+    if transaction.status != APPLIED:
+        raise FileTransactionConflict(transaction.error or f"File transaction {operation_id} did not apply")
+    return transaction.result
+
+
+def _is_transactional_docker_file(sandbox: Sandbox, path: str) -> bool:
+    from my_assistant.sandbox.docker_file_transactions import is_docker_transaction_path
+
+    return getattr(sandbox, "supports_file_transactions", False) is True and is_docker_transaction_path(path)
 
 
 def _transactional_local_write(
@@ -2853,6 +2905,8 @@ def write_file_tool(
                     content=content,
                     append=append,
                 )
+            if _is_transactional_docker_file(sandbox, path):
+                return _transactional_docker_write(runtime, sandbox, path, content, append=append)
             sandbox.write_file(path, content, append)
         return "OK"
     except FileTransactionConflict as e:
@@ -2921,6 +2975,8 @@ def str_replace_tool(
                 path = _resolve_and_validate_user_data_path(path, thread_data, write=True)
             # Custom mount paths are resolved by LocalSandbox._resolve_path()
         with get_file_operation_lock(sandbox, path):
+            if _is_transactional_docker_file(sandbox, path):
+                return _transactional_docker_write(runtime, sandbox, path, new_str, replacement=(old_str, replace_all))
             if is_local_sandbox(runtime):
                 store, operation_id, _ = _file_transaction_store(runtime, "str_replace", requested_path)
                 resumed = _resume_existing_file_transaction(store, operation_id, sandbox, path)

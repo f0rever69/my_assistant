@@ -9,15 +9,17 @@ materialized checkpoint.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import os
 import sqlite3
 import threading
 from collections.abc import Iterable
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 from my_assistant.config.paths import get_paths
 from my_assistant.config.workspace import Workspace
@@ -73,11 +75,14 @@ class FileTransaction:
     error: str | None
     created_at: str
     updated_at: str
+    docker_scope: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         value = asdict(self)
         value.pop("pre_content", None)
         value.pop("expected_content", None)
+        if self.docker_scope is None:
+            value.pop("docker_scope")
         return value
 
 
@@ -131,26 +136,126 @@ def _lock_for(root: Path) -> threading.RLock:
 class FileTransactionStore:
     """Per-thread durable operation log with file snapshots for rollback."""
 
-    def __init__(self, root: str | Path, thread_id: str, *, workspace: object = None):
+    def __init__(
+        self,
+        root: str | Path,
+        thread_id: str,
+        *,
+        workspace: object = None,
+        user_id: str | None = None,
+        sandbox=None,
+        execution_context: dict | None = None,
+    ):
+        from my_assistant.runtime.user_context import get_effective_user_id
+
         self.root = Path(root)
         self.thread_id = validate_thread_id(thread_id)
         self.root.mkdir(parents=True, exist_ok=True)
         self.db_path = self.root / _DB_NAME
         self.snapshot_dir = self.root / _SNAPSHOT_DIR
-        self.workspace = workspace if isinstance(workspace, Workspace) else Workspace.from_context(workspace)
+        self.workspace = (
+            workspace
+            if isinstance(workspace, Workspace)
+            else Workspace.from_context(workspace)
+        )
+        self.user_id = user_id or get_effective_user_id()
+        self.sandbox = sandbox
+        self._recovery_sandbox = None
+        self._docker_leases: ExitStack | None = None
+        self.execution_context = execution_context or {}
         self._lock = _lock_for(self.root)
         self._ensure_schema()
 
-    def _validate_target(self, path: str) -> None:
-        if self.workspace is not None:
+    def __enter__(self) -> Self:
+        self._docker_leases = ExitStack()
+        return self
+
+    def __exit__(self, *exc_info) -> None:
+        if self._docker_leases is not None:
+            try:
+                self._docker_leases.close()
+            finally:
+                self._docker_leases = None
+                self._recovery_sandbox = None
+
+    def _validate_target(self, path: str, docker_scope: str | None = None) -> None:
+        if docker_scope is not None:
+            if self.docker_scope(path) != docker_scope:
+                raise FileTransactionRecoveryRequired(
+                    "The Docker file mount changed; restore the original Workspace policy before recovery"
+                )
+        elif self.workspace is not None:
             self.workspace.check(path, write=True)
+
+    def docker_scope(self, path: str) -> str:
+        from my_assistant.sandbox.docker_file_transactions import docker_target_scope
+
+        try:
+            return docker_target_scope(
+                path, self.thread_id, self.user_id, self.workspace
+            )
+        except FileNotFoundError as exc:
+            raise FileTransactionRecoveryRequired(
+                "The original Docker file mount is unavailable"
+            ) from exc
+
+    def _docker_request(self, path: str, scope: str, action: str, **kwargs):
+        from my_assistant.sandbox.docker_file_transactions import (
+            acquire_transaction_sandbox,
+        )
+
+        self._validate_target(path, scope)
+        request = {"path": path, "action": action, **kwargs}
+        if self.sandbox is not None:
+            reply = self.sandbox.run_file_transaction(request)
+        elif self._docker_leases is not None:
+            if self._recovery_sandbox is None:
+                self._recovery_sandbox = self._docker_leases.enter_context(
+                    acquire_transaction_sandbox(
+                        self.thread_id,
+                        self.user_id,
+                        self.workspace,
+                        self.execution_context,
+                    )
+                )
+            self._validate_target(path, scope)
+            reply = self._recovery_sandbox.run_file_transaction(request)
+        else:
+            with acquire_transaction_sandbox(
+                self.thread_id, self.user_id, self.workspace, self.execution_context
+            ) as sandbox:
+                self._validate_target(path, scope)
+                reply = sandbox.run_file_transaction(request)
+        if "conflict" in reply:
+            raise FileTransactionConflict(reply["conflict"])
+        if "error" in reply:
+            raise OSError(reply["error"])
+        return reply["result"]
+
+    def read_docker_file(self, path: str, scope: str) -> bytes | None:
+        data = self._docker_request(path, scope, "read")
+        return None if data is None else base64.b64decode(data, validate=True)
+
+    def _hash_target(self, transaction: FileTransaction) -> str:
+        self._validate_target(transaction.target_path, transaction.docker_scope)
+        if transaction.docker_scope is not None:
+            return self._docker_request(
+                transaction.target_path, transaction.docker_scope, "hash"
+            )
+        return hash_path(transaction.target_path)
 
     def _expected_staged_path(self, target_path: str, operation_id: str) -> Path:
         return Path(os.path.abspath(staged_content_path(target_path, operation_id)))
 
     def _validate_staged_path(self, transaction: FileTransaction) -> Path:
-        expected = self._expected_staged_path(transaction.target_path, transaction.operation_id)
-        actual = Path(os.path.abspath(transaction.staged_path)) if transaction.staged_path else None
+        expected = self._expected_staged_path(
+            transaction.target_path, transaction.operation_id
+        )
+        actual = (
+            Path(os.path.abspath(transaction.staged_path))
+            if transaction.staged_path
+            else None
+        )
         if actual != expected or expected.is_symlink():
             raise FileTransactionConflict(f"Invalid staged path in transaction {transaction.operation_id}")
         return expected
@@ -168,6 +273,7 @@ class FileTransactionStore:
 
     def _ensure_schema(self) -> None:
         with self._lock, self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
             connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS file_transactions (
@@ -188,7 +294,8 @@ class FileTransactionStore:
                     result TEXT NOT NULL,
                     error TEXT,
                     created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
+                    updated_at TEXT NOT NULL,
+                    docker_scope TEXT
                 )
                 """
             )
@@ -197,6 +304,8 @@ class FileTransactionStore:
                 connection.execute("ALTER TABLE file_transactions ADD COLUMN expected_content BLOB NOT NULL DEFAULT X''")
             if "pre_content" not in columns:
                 connection.execute("ALTER TABLE file_transactions ADD COLUMN pre_content BLOB")
+            if "docker_scope" not in columns:
+                connection.execute("ALTER TABLE file_transactions ADD COLUMN docker_scope TEXT")
             connection.execute("CREATE INDEX IF NOT EXISTS idx_file_transactions_status ON file_transactions(thread_id, status, created_at)")
 
     @staticmethod
@@ -232,18 +341,19 @@ class FileTransactionStore:
         target_path: str,
         pre_content: bytes | None,
         expected_content: bytes,
-        staged_path: str,
+        staged_path: str | None,
         result: str = "OK",
+        docker_scope: str | None = None,
     ) -> FileTransaction:
-        self._validate_target(target_path)
-        if Path(os.path.abspath(staged_path)) != self._expected_staged_path(target_path, operation_id):
+        self._validate_target(target_path, docker_scope)
+        if docker_scope is None and (staged_path is None or Path(os.path.abspath(staged_path)) != self._expected_staged_path(target_path, operation_id)):
             raise FileTransactionConflict(f"Invalid staged path for operation {operation_id}")
         existing = self.get(operation_id)
         pre_hash = _MISSING_HASH if pre_content is None else hash_bytes(pre_content)
         expected_hash = hash_bytes(expected_content)
         if existing is not None:
-            identity = (existing.tool_call_id, existing.tool_name, os.path.normcase(existing.target_path), existing.pre_hash, existing.expected_hash)
-            requested = (tool_call_id, tool_name, os.path.normcase(target_path), pre_hash, expected_hash)
+            identity = (existing.tool_call_id, existing.tool_name, os.path.normcase(existing.target_path), existing.pre_hash, existing.expected_hash, existing.docker_scope)
+            requested = (tool_call_id, tool_name, os.path.normcase(target_path), pre_hash, expected_hash, docker_scope)
             if identity != requested:
                 raise FileTransactionConflict(f"Operation id {operation_id!r} was reused for a different file mutation")
             return existing
@@ -260,8 +370,8 @@ class FileTransactionStore:
                 INSERT INTO file_transactions (
                     operation_id, thread_id, tool_call_id, tool_name, display_path,
                     target_path, pre_hash, pre_content, expected_hash, expected_content, pre_exists, snapshot_path,
-                    staged_path, status, result, error, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+                    staged_path, status, result, error, created_at, updated_at, docker_scope
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
                 """,
                 (
                     operation_id,
@@ -281,6 +391,7 @@ class FileTransactionStore:
                     result,
                     timestamp,
                     timestamp,
+                    docker_scope,
                 ),
             )
         prepared = self.get(operation_id)
@@ -322,8 +433,7 @@ class FileTransactionStore:
         return value
 
     def reconcile(self, transaction: FileTransaction) -> FileTransaction:
-        self._validate_target(transaction.target_path)
-        current_hash = hash_path(transaction.target_path)
+        current_hash = self._hash_target(transaction)
         if transaction.status == ROLLBACK_PREPARED:
             if current_hash == transaction.pre_hash:
                 return self.transition(transaction.operation_id, ROLLED_BACK)
@@ -351,7 +461,6 @@ class FileTransactionStore:
         return [self.reconcile(item) for item in self.list(ACTIVE_STATUSES)]
 
     def continue_prepared(self, transaction: FileTransaction) -> FileTransaction:
-        self._validate_target(transaction.target_path)
         transaction = self.reconcile(transaction)
         if transaction.status == APPLIED:
             return transaction
@@ -359,6 +468,19 @@ class FileTransactionStore:
             raise FileTransactionConflict(transaction.error or f"Conflicting file transaction: {transaction.operation_id}")
         if transaction.status != PREPARED:
             return transaction
+        if transaction.docker_scope is not None:
+            if hash_bytes(transaction.expected_content) != transaction.expected_hash:
+                return self.transition(transaction.operation_id, CONFLICT, error="Prepared content is unavailable; cannot continue")
+            self._ensure_snapshot(transaction)
+            try:
+                self._docker_request(
+                    transaction.target_path, transaction.docker_scope, "replace",
+                    before_hash=transaction.pre_hash,
+                    content=base64.b64encode(transaction.expected_content).decode("ascii"),
+                )
+            except FileTransactionConflict as exc:
+                return self.transition(transaction.operation_id, CONFLICT, error=str(exc))
+            return self.transition(transaction.operation_id, APPLIED)
         if hash_path(transaction.target_path) != transaction.pre_hash:
             raise FileTransactionConflict(f"Target changed before operation {transaction.operation_id} could continue")
         self._ensure_snapshot(transaction)
@@ -381,7 +503,8 @@ class FileTransactionStore:
         if transaction.status != APPLIED:
             raise FileTransactionError(f"Cannot commit {operation_id} from {transaction.status}")
         value = self.transition(operation_id, COMMITTED)
-        _unlink_if_exists(str(self._validate_staged_path(transaction)))
+        if transaction.docker_scope is None:
+            _unlink_if_exists(str(self._validate_staged_path(transaction)))
         with self._lock, self._connect() as connection:
             connection.execute(
                 "UPDATE file_transactions SET expected_content = X'' WHERE operation_id = ?",
@@ -393,17 +516,29 @@ class FileTransactionStore:
         transaction = self.get(operation_id)
         if transaction is None:
             raise FileTransactionError(f"Unknown file transaction: {operation_id}")
-        self._validate_target(transaction.target_path)
+        self._validate_target(transaction.target_path, transaction.docker_scope)
         if transaction.status == ROLLED_BACK:
             return transaction
         if transaction.status == ROLLBACK_PREPARED:
             transaction = self.reconcile(transaction)
             if transaction.status == ROLLED_BACK:
                 return transaction
-        current_hash = hash_path(transaction.target_path)
+        current_hash = self._hash_target(transaction)
         if current_hash not in {transaction.pre_hash, transaction.expected_hash}:
             raise FileTransactionConflict(f"Refusing rollback because {transaction.display_path} was modified outside this transaction")
         transaction = self.transition(operation_id, ROLLBACK_PREPARED)
+        if transaction.docker_scope is not None:
+            if current_hash != transaction.pre_hash:
+                if transaction.pre_exists:
+                    self._ensure_snapshot(transaction)
+                    original = Path(transaction.snapshot_path).read_bytes()
+                    self._docker_request(
+                        transaction.target_path, transaction.docker_scope, "replace",
+                        before_hash=current_hash, content=base64.b64encode(original).decode("ascii"),
+                    )
+                else:
+                    self._docker_request(transaction.target_path, transaction.docker_scope, "delete", before_hash=current_hash)
+            return self.transition(operation_id, ROLLED_BACK)
         target = Path(transaction.target_path)
         if transaction.pre_exists:
             self._ensure_snapshot(transaction)
@@ -421,9 +556,10 @@ class FileTransactionStore:
             raise FileTransactionError(f"Unknown file transaction: {operation_id}")
         if transaction.status == COMMITTED:
             raise FileTransactionError(f"Cannot abandon committed operation {operation_id}; roll it back instead")
-        staged = self._validate_staged_path(transaction)
+        staged = self._validate_staged_path(transaction) if transaction.docker_scope is None else None
         value = self.transition(operation_id, ABANDONED)
-        _unlink_if_exists(str(staged))
+        if staged is not None:
+            _unlink_if_exists(str(staged))
         return value
 
 

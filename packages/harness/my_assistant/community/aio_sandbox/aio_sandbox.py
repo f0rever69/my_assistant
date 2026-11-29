@@ -67,6 +67,7 @@ class AioSandbox(Sandbox):
         home_dir: str | None = None,
         request_headers: dict[str, str] | None = None,
         command_runner: Callable[[str, dict[str, str] | None, float | None], str] | None = None,
+        file_transaction_runner: Callable[[dict], dict] | None = None,
     ):
         """Initialize the AIO sandbox.
 
@@ -79,6 +80,7 @@ class AioSandbox(Sandbox):
         """
         super().__init__(id)
         self._command_runner = command_runner
+        self._file_transaction_runner = file_transaction_runner
         if command_runner is not None:
             self.persistent_shell_sessions = False
         self._base_url = base_url
@@ -659,6 +661,15 @@ class AioSandbox(Sandbox):
                 resolved,
                 pipeline_exit_code=getattr(result.data, "exit_code", None),
             )
+
+    @property
+    def supports_file_transactions(self) -> bool:
+        return getattr(self, "_file_transaction_runner", None) is not None
+
+    def run_file_transaction(self, request: dict) -> dict:
+        if not self.supports_file_transactions:
+            raise OSError("This Docker provider does not support transactional file writes")
+        return self._file_transaction_runner(request)
 
     def write_file(self, path: str, content: str, append: bool = False) -> None:
         """Write content to a file in the sandbox.

@@ -4,6 +4,7 @@ import os
 import subprocess
 import uuid
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 from my_assistant.config.workspace import Workspace, workspace_scope
@@ -283,25 +284,46 @@ def test_real_docker_isolation_and_timeout(workspace):
     os.environ.get("MY_ASSISTANT_TEST_DOCKER") != "1",
     reason="requires local Docker and AIO image",
 )
-def test_local_cli_uses_docker_workspace(workspace, monkeypatch, capsys):
+@pytest.mark.parametrize("network_enabled", [False, True])
+def test_local_cli_uses_docker_workspace(workspace, monkeypatch, capsys, network_enabled):
+    import ipaddress
+
     from langchain_core.language_models.fake_chat_models import (
         FakeMessagesListChatModel,
     )
     from langchain_core.messages import AIMessage, ToolMessage
     from my_assistant import client as client_module
+    from my_assistant.community import url_safety
+    from my_assistant.community.bing_search import tools as search_tools
+    from my_assistant.community.jina_ai.jina_client import JinaClient
     from my_assistant.config import get_app_config
     from my_assistant.runtime.checkpointer.provider import reset_checkpointer
-    from my_assistant.sandbox.sandbox_provider import get_sandbox_provider
+    from my_assistant.sandbox.sandbox_provider import (
+        get_sandbox_provider,
+        shutdown_sandbox_provider,
+    )
     from my_assistant.tui.cli import main
     from my_assistant.tui.session import open_session
     from my_assistant.workspaces import get_workspace_registry
 
+    def search(query, settings, time_range):
+        assert query == "public material"
+        return [{"title": "Search result", "url": "https://example.com/"}], None, ["bing"]
+
+    async def crawl(self, url, **kwargs):
+        assert url == "https://example.com/"
+        return "<html><body><article><h1>Public test source</h1><p>This is a publicly readable article.</p></article></body></html>"
+
+    monkeypatch.setattr(search_tools, "_search_with_fallback", search)
+    monkeypatch.setattr(JinaClient, "crawl", crawl)
+    monkeypatch.setattr(url_safety, "resolve_host_addresses", lambda host: [ipaddress.ip_address("93.184.216.34")])
+
     class ScriptedModel(FakeMessagesListChatModel):
         def bind_tools(self, tools, **kwargs):
-            assert {"bash", "present_files"} <= {tool.name for tool in tools}
-            assert not {"web_search", "web_fetch", "invoke_acp_agent"} & {
-                tool.name for tool in tools
-            }
+            names = {tool.name for tool in tools}
+            assert {"bash", "present_files"} <= names
+            assert names & {"web_search", "web_fetch"} == ({"web_search", "web_fetch"} if network_enabled else set())
+            assert not {"browser_navigate", "web_capture", "invoke_acp_agent"} & names
             return self
 
         def _generate(self, messages, **kwargs):
@@ -313,14 +335,23 @@ def test_local_cli_uses_docker_workspace(workspace, monkeypatch, capsys):
                 if latest.tool_call_id == "bash-call":
                     assert "project source" in latest.content
                     assert "Exit Code:" not in latest.content
+                elif latest.tool_call_id == "search-call":
+                    assert "Search result" in latest.content
+                elif latest.tool_call_id == "fetch-call":
+                    assert "Public test source" in latest.content
                 else:
                     assert latest.tool_call_id == "present-call"
                     assert latest.content == "Successfully presented files"
             return super()._generate(messages, **kwargs)
 
     def create_model(*args, **kwargs):
+        web_responses = [
+            AIMessage(content="", tool_calls=[{"name": "web_search", "id": "search-call", "args": {"query": "public material"}}]),
+            AIMessage(content="", tool_calls=[{"name": "web_fetch", "id": "fetch-call", "args": {"url": "https://example.com/"}}]),
+        ] if network_enabled else []
         return ScriptedModel(
             responses=[
+                *web_responses,
                 AIMessage(
                     content="",
                     tool_calls=[
@@ -329,7 +360,8 @@ def test_local_cli_uses_docker_workspace(workspace, monkeypatch, capsys):
                             "id": "bash-call",
                             "args": {
                                 "command": (
-                                    "cat docs/sample.txt && printf 'cli result' > docs/cli.txt "
+                                    "test \"$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' http://example.com)\" = 403 "
+                                    "&& cat docs/sample.txt && printf 'cli result' > docs/cli.txt "
                                     "&& printf 'output artifact' > /mnt/user-data/outputs/cli.txt"
                                 )
                             },
@@ -366,6 +398,7 @@ def test_local_cli_uses_docker_workspace(workspace, monkeypatch, capsys):
         allowed_read_paths=["docs"],
         allowed_write_paths=["docs"],
     )
+    shutdown_sandbox_provider()
     provider = get_sandbox_provider()
     thread = "docker-cli-review"
     try:
@@ -380,6 +413,7 @@ def test_local_cli_uses_docker_workspace(workspace, monkeypatch, capsys):
                     thread,
                     "--recursion-limit",
                     "120",
+                    *(["--workspace-network"] if network_enabled else []),
                 ]
             )
             == 0
@@ -394,6 +428,8 @@ def test_local_cli_uses_docker_workspace(workspace, monkeypatch, capsys):
         assert output.read_text(encoding="utf-8") == "output artifact"
         assert not provider._sandboxes
         assert not provider._warm_pool
+        registered = registry.resolve(registered.id)
+        assert registered.network_enabled == network_enabled
         session = open_session(persistence=False)
         try:
             from my_assistant.sandbox.file_effects import FILE_EFFECT_KEY
@@ -422,4 +458,125 @@ def test_local_cli_uses_docker_workspace(workspace, monkeypatch, capsys):
         finally:
             session.close()
     finally:
-        provider.shutdown()
+        shutdown_sandbox_provider()
+
+
+@pytest.mark.skipif(
+    os.environ.get("MY_ASSISTANT_TEST_DOCKER") != "1",
+    reason="requires local Docker and AIO image",
+)
+def test_docker_file_transaction_recovers_after_container_release(
+    workspace, monkeypatch
+):
+    from langchain_core.messages import AIMessage, ToolMessage
+    from langgraph.runtime import Runtime
+    from my_assistant.agents.middlewares.file_transaction_recovery_middleware import (
+        FileTransactionRecoveryMiddleware,
+    )
+    from my_assistant.client import MyAssistantClient
+    from my_assistant.config import get_app_config
+    from my_assistant.sandbox.file_transactions import (
+        APPLIED,
+        COMMITTED,
+        PREPARED,
+        ROLLED_BACK,
+        FileTransactionStore,
+        transaction_root,
+    )
+    from my_assistant.sandbox.sandbox_provider import (
+        get_sandbox_provider,
+        shutdown_sandbox_provider,
+    )
+    from my_assistant.sandbox.tools import str_replace_tool, write_file_tool
+
+    config = get_app_config()
+    monkeypatch.setattr(
+        config.sandbox, "container_prefix", f"ma-file-tx-{uuid.uuid4().hex[:10]}"
+    )
+    shutdown_sandbox_provider()
+    provider = get_sandbox_provider()
+    thread = "docker-file-tx"
+    context = {
+        "thread_id": thread,
+        "user_id": "default",
+        "workspace": workspace.to_context(),
+    }
+    store = FileTransactionStore(
+        transaction_root(thread, workspace=workspace), thread, workspace=workspace
+    )
+    target = "/mnt/user-data/workspace/docs/sample.txt"
+    try:
+        with workspace_scope(workspace):
+            sandbox_id = provider.acquire(thread, user_id="default")
+        sandbox = provider.get(sandbox_id)
+        runtime = SimpleNamespace(
+            context=context,
+            config={},
+            tool_call_id="append-call",
+            state={"sandbox": {"sandbox_id": sandbox_id}},
+        )
+        assert write_file_tool.func(runtime, target, " appended", append=True) == "OK"
+        assert write_file_tool.func(runtime, target, " appended", append=True) == "OK"
+        assert sandbox.read_file(target) == "project source appended"
+        assert store.get("append-call").status == APPLIED
+        MyAssistantClient._commit_file_transactions_from_messages(
+            store, [ToolMessage("OK", tool_call_id="append-call")]
+        )
+
+        runtime.tool_call_id = "output-call"
+        output = "/mnt/user-data/outputs/large.txt"
+        body = "a" * (160 * 1024)
+        assert write_file_tool.func(runtime, output, body, append=True) == "OK"
+        assert store.get("output-call").status == APPLIED
+        MyAssistantClient._commit_file_transactions_from_messages(
+            store, [ToolMessage("OK", tool_call_id="output-call")]
+        )
+        assert (workspace.runtime_dir(thread) / "outputs/large.txt").read_text(
+            encoding="utf-8"
+        ) == body
+
+        runtime.tool_call_id = "edit-call"
+        execute = sandbox.run_file_transaction
+
+        def lost_reply(request):
+            reply = execute(request)
+            if request["action"] == "replace" and "result" in reply:
+                raise OSError("simulated interruption after atomic replacement")
+            return reply
+
+        monkeypatch.setattr(sandbox, "run_file_transaction", lost_reply)
+        result = str_replace_tool.func(runtime, target, "appended", "edited")
+        assert result.startswith("Error:")
+        assert store.get("edit-call").status == PREPARED
+        assert sandbox.read_file(target) == "project source edited"
+        provider.release(sandbox_id)
+
+        messages = [
+            AIMessage(
+                content="",
+                tool_calls=[{"name": "str_replace", "id": "edit-call", "args": {}}],
+            ),
+            ToolMessage(result, tool_call_id="edit-call", status="error"),
+        ]
+        recovery = FileTransactionRecoveryMiddleware().before_agent(
+            {"messages": messages}, Runtime(context=context)
+        )
+        [receipt] = [
+            message
+            for message in recovery["messages"]
+            if isinstance(message, ToolMessage)
+        ]
+        assert receipt.tool_call_id == "edit-call" and receipt.status == "success"
+        MyAssistantClient._commit_file_transactions_from_messages(store, [receipt])
+        assert store.get("edit-call").status == COMMITTED
+        with store:
+            assert store.rollback("edit-call").status == ROLLED_BACK
+        copy = prepare_workspace_copy(workspace, thread, "default")
+        assert (copy / "docs/sample.txt").read_text(
+            encoding="utf-8"
+        ) == "project source appended"
+        assert (workspace.root / "docs/sample.txt").read_text(
+            encoding="utf-8"
+        ) == "project source"
+    finally:
+        shutdown_sandbox_provider()

@@ -9,6 +9,9 @@ CONVERSATION_TOOL_USE = "my_assistant.tools.conversation:read_conversation"
 # The Gateway sizes reader pages by this tool's tool-output budget entry.
 CONVERSATION_TOOL_NAME = "read_conversation"
 
+# Host-side readers admitted to an isolated run only with Workspace opt-in.
+WORKSPACE_WEB_READ_METADATA_KEY = "my_assistant_workspace_web_read"
+
 # Hidden subdirectory (under a thread's outputs dir) that holds the browser
 # tools' per-step screenshots. These are transient live-progress frames, not
 # deliverables, so the workspace-changes scanner excludes this directory. Both

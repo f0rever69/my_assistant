@@ -106,6 +106,8 @@ class Workspace:
 
     def is_ignored(self, path: str | os.PathLike[str]) -> bool:
         resolved = self.resolve(path)
+        if resolved.name.startswith(".my-assistant-write-") and resolved.name.endswith(".tmp"):
+            return True
         relative = resolved.relative_to(self.root).as_posix()
         return any(
             fnmatch.fnmatch(relative, pattern)

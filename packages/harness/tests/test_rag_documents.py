@@ -22,6 +22,21 @@ def test_text_locations_and_unmodified_chinese(tmp_path):
         read_source(workspace, "../outside.txt")
 
 
+def test_chunks_keep_clause_boundaries_and_preserve_sentences():
+    long_clause = "甲" * 259 + "。" + "乙" * 200 + "。"
+    passages = extract_passages(
+        ".md", f"# 费用制度\n第一条 {long_clause}\n第二条 特殊情况可延期。".encode()
+    )
+    heading, first, continuation, exception = passages
+    assert heading.location == "行 1–1"
+    assert first.text + continuation.text == "第一条 " + long_clause
+    assert first.text.endswith("。")
+    assert first.location == continuation.location == "行 2–2"
+    assert first.block == continuation.block != exception.block
+    assert exception.location == "行 3–3"
+    assert all(len(passage.text) <= 400 for passage in passages)
+
+
 def test_docx_locations_and_missing_text():
     data = io.BytesIO()
     with ZipFile(data, "w") as archive:

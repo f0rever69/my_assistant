@@ -125,7 +125,7 @@ def _render_tool(row: ToolRow) -> RenderableType:
     return head
 
 
-def render_status(state: ViewState, *, model: str, thread_label: str, spinner: str = "", elapsed: str = "") -> Text:
+def render_status(state: ViewState, *, spinner: str = "", elapsed: str = "") -> Text:
     text = Text(no_wrap=True, overflow="ellipsis")
     if state.streaming:
         text.append(f"{spinner} working", style=f"bold {THEME.warning}")
@@ -134,10 +134,6 @@ def render_status(state: ViewState, *, model: str, thread_label: str, spinner: s
     if state.title:
         text.append("  ")
         text.append(state.title, style=f"italic {THEME.muted}")
-    text.append("   ")
-    text.append(model or "default", style=THEME.primary)
-    text.append("   ")
-    text.append(thread_label, style=THEME.muted)
     if elapsed:
         text.append("   ")
         text.append(elapsed, style=THEME.dim)

@@ -2411,16 +2411,19 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
         if self._config.get("isolate_workspace"):
             from functools import partial
 
-            from .docker_exec import execute_isolated_command
+            from .docker_exec import execute_file_transaction, execute_isolated_command
 
+            container_ref = info.container_id or info.container_name
+            timeout = self._config["bash_command_timeout"]
             runner = partial(
                 execute_isolated_command,
-                info.container_id or info.container_name,
-                self._config["bash_command_timeout"],
+                container_ref,
+                timeout,
             )
             return AioSandbox(
                 id=info.sandbox_id, base_url=info.sandbox_url,
                 request_headers=info.request_headers, command_runner=runner,
+                file_transaction_runner=partial(execute_file_transaction, container_ref, timeout),
             )
         return AioSandbox(id=info.sandbox_id, base_url=info.sandbox_url, request_headers=info.request_headers)
 

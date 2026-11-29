@@ -170,3 +170,79 @@ def test_timeout_and_replacing_the_knowledge_base_block_publication(tmp_path):
         assert answer.status == "unverified"
         assert not answer.findings[0].citations
         assert "private model error" not in answer.render()
+
+
+def test_adjacent_exception_reaches_verifier_and_keeps_its_own_citation(tmp_path):
+    rule = "第一条 出差结束后30天内提交报销。"
+    exception = "第二条 特殊情况经批准可延至45天。"
+    (tmp_path / "制度.md").write_text(
+        f"# 差旅\n{rule}\n{exception}\n# 年假\n特殊情况需提前7天申请。",
+        encoding="utf-8",
+    )
+    index = KnowledgeIndex(tmp_path / "kb.sqlite", Workspace.from_path(tmp_path))
+    index.refresh(".")
+    question = "差旅报销期限"
+    assert [hit.text for hit in index.search(question)[1]] == [rule]
+    _, hits, related = index.search_for_answer(question)
+    primary, extra = hits
+    assert extra.text == exception and related[primary.chunk_id] == [extra]
+    primary_quote = {"chunk_id": primary.chunk_id, "quote": rule}
+    exception_quote = {"chunk_id": extra.chunk_id, "quote": exception}
+
+    class CheckingModel(MockEvidenceModel):
+        def extract(self, payload):
+            assert [item["text"] for item in payload["passages"]] == [rule, exception]
+            assert {item["source"] for item in payload["passages"]} == {"D1"}
+            return super().extract(payload)
+
+        def verify(self, payload):
+            first, second = payload["claims"]
+            [cited] = first["evidence"]
+            assert cited["quote"] == rule and exception in cited["context"]
+            assert [cite["quote"] for cite in second["evidence"]] == [rule, exception]
+            return super().verify(payload)
+
+    model = CheckingModel(
+        {
+            "extract": {
+                "topics": [
+                    {
+                        "question": question,
+                        "claims": [
+                            {
+                                "text": "所有报销都必须在30天内提交",
+                                "quotes": [primary_quote],
+                            },
+                            {
+                                "text": "出差后30天内提交报销，特殊情况经批准可延至45天",
+                                "quotes": [primary_quote, exception_quote],
+                            },
+                        ],
+                    }
+                ]
+            },
+            "verify": {
+                "judgments": [
+                    {
+                        "claim_id": "1",
+                        "verdict": "insufficient",
+                        "evidence_ids": ["1.1"],
+                    },
+                    {
+                        "claim_id": "2",
+                        "verdict": "supported",
+                        "evidence_ids": ["2.1", "2.2"],
+                    },
+                ]
+            },
+        }
+    )
+
+    answer = KnowledgeService(index, model).ask(question)
+
+    assert answer.status == "partial"
+    assert not answer.findings[0].text
+    assert [cite.hit.location for cite in answer.findings[1].citations] == [
+        "行 2–2",
+        "行 3–3",
+    ]

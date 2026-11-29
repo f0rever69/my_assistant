@@ -12,6 +12,7 @@ from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from langgraph.runtime import Runtime
 
 from my_assistant.runtime.user_context import resolve_runtime_user_id
+from my_assistant.sandbox.exceptions import SandboxError
 from my_assistant.sandbox.file_transactions import (
     ABANDONED,
     ACTIVE_STATUSES,
@@ -21,6 +22,7 @@ from my_assistant.sandbox.file_transactions import (
     RECOVERY_STATUSES,
     ROLLBACK_PREPARED,
     ROLLED_BACK,
+    FileTransactionError,
     FileTransactionStore,
     transaction_root,
 )
@@ -63,7 +65,13 @@ class FileTransactionRecoveryMiddleware(AgentMiddleware[FileTransactionState]):
             ),
             thread_id,
             workspace=context.get("workspace") or (state.get("thread_data") or {}).get("workspace_policy"),
+            user_id=resolve_runtime_user_id(runtime),
+            execution_context=context,
         )
+        with store:
+            return self._recover(store, state, context)
+
+    def _recover(self, store: FileTransactionStore, state: FileTransactionState, context: dict) -> dict | None:
         messages = list(state.get("messages") or [])
         result_by_call = {
             str(message.tool_call_id): message
@@ -82,18 +90,29 @@ class FileTransactionRecoveryMiddleware(AgentMiddleware[FileTransactionState]):
 
         for transaction in store.list(RECOVERY_STATUSES):
             call_id = transaction.tool_call_id
-            if transaction.status in ACTIVE_STATUSES:
-                transaction = store.reconcile(transaction)
-            if transaction.status == ROLLBACK_PREPARED:
-                transaction = store.rollback(transaction.operation_id)
-            if transaction.status == PREPARED and context.get("resume_file_writes") is True:
-                transaction = store.continue_prepared(transaction)
             existing_result = result_by_call.get(call_id)
+            try:
+                if transaction.status in ACTIVE_STATUSES:
+                    transaction = store.reconcile(transaction)
+                if transaction.status == ROLLBACK_PREPARED:
+                    transaction = store.rollback(transaction.operation_id)
+                if transaction.status == PREPARED and context.get("resume_file_writes") is True:
+                    transaction = store.continue_prepared(transaction)
+            except (OSError, FileTransactionError, SandboxError) as exc:
+                if transaction.docker_scope is None:
+                    raise
+                if call_id in call_ids and existing_result is None:
+                    updates.append(ToolMessage(
+                        content=f"Error: Docker file recovery is pending: {exc}",
+                        name=transaction.tool_name, tool_call_id=call_id, status="error",
+                        additional_kwargs={"my_assistant_file_transaction": transaction.operation_id},
+                    ))
+                continue
             if existing_result is not None:
                 if transaction.status == APPLIED and existing_result.status != "error":
                     store.commit(transaction.operation_id)
                     continue
-                if transaction.status not in {CONFLICT, ROLLED_BACK, ABANDONED}:
+                if transaction.status not in {APPLIED, CONFLICT, ROLLED_BACK, ABANDONED}:
                     continue
                 replaced_call_ids.add(call_id)
             if call_id not in call_ids:
@@ -106,6 +125,7 @@ class FileTransactionRecoveryMiddleware(AgentMiddleware[FileTransactionState]):
                     content=f"OK (recovered file write {transaction.operation_id})",
                     name=transaction.tool_name,
                     tool_call_id=call_id,
+                    id=getattr(existing_result, "id", None),
                     additional_kwargs={"my_assistant_file_transaction": transaction.operation_id},
                 )
             elif transaction.status == CONFLICT:

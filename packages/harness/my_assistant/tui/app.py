@@ -1088,7 +1088,7 @@ class MyAssistantTUI(App):
         text = transcript_text(self.state, last=(mode == "last"))
         if mode == "all":
             progress = selectable_rich_text(render_progress(self.state, enabled=self._plan_enabled, preview=self._preview_next), self.console, 120).plain
-            status = render_status(self.state, model=self._model, thread_label=self._thread_label()).plain
+            status = render_status(self.state).plain
             header = f"线程：{self._conv_thread_id or '新线程'}\n模型：{self._model or '默认'}\n工作区：{(self._workspace_context or {}).get('root_path', '线程存储')}\n"
             text = header + "\n" + progress + "\n" + text + "\n\n" + status
         self.push_screen(TextViewScreen(text, "全部终端文字" if mode == "all" else "最近一条消息"))
@@ -1764,12 +1764,7 @@ class MyAssistantTUI(App):
         self.query_one("#progress-content", Static).update(render_progress(self.state, enabled=self._plan_enabled, preview=self._preview_next))
         spinner = SYMBOLS["spinner"][self._spinner_idx] if self._streaming else ""
         self.query_one("#status", Static).update(
-            render_status(
-                self.state,
-                model=self._model,
-                thread_label=self._thread_label(),
-                spinner=spinner,
-            )
+            render_status(self.state, spinner=spinner)
         )
 
 

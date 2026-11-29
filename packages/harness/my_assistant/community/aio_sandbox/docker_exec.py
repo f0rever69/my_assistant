@@ -5,6 +5,7 @@ import math
 import subprocess
 import tempfile
 import threading
+from pathlib import Path
 
 _MAX_CAPTURE = 1024 * 1024
 _RUN_COMMAND = (
@@ -22,6 +23,32 @@ def execute_isolated_command(
     timeout: float | None,
 ) -> str:
     deadline = float(default_timeout if timeout is None else timeout)
+    return _execute_python(
+        container_ref, deadline, _RUN_COMMAND, [command, env or {}], _MAX_CAPTURE
+    )
+
+
+def execute_file_transaction(container_ref: str, timeout: float, request: dict) -> dict:
+    program = (
+        Path(__file__)
+        .with_name("file_transaction_worker.py")
+        .read_text(encoding="utf-8")
+    )
+    output = _execute_python(container_ref, timeout, program, request, 46 * 1024 * 1024)
+    try:
+        reply = json.loads(output)
+    except ValueError as exc:
+        raise OSError(
+            "Docker file transaction did not return a result; inspect or retry the operation"
+        ) from exc
+    if not isinstance(reply, dict):
+        raise OSError("Docker file transaction returned an invalid result")
+    return reply
+
+
+def _execute_python(
+    container_ref: str, deadline: float, program: str, payload: object, max_capture: int
+) -> str:
     if not math.isfinite(deadline) or deadline <= 0:
         raise ValueError("Docker command timeout must be positive and finite")
     checked = subprocess.run(
@@ -47,7 +74,7 @@ def execute_isolated_command(
         "python3",
         "-I",
         "-c",
-        _RUN_COMMAND,
+        program,
     ]
     captured = bytearray()
     truncated = False
@@ -55,12 +82,12 @@ def execute_isolated_command(
     def drain(pipe):
         nonlocal truncated
         for chunk in iter(lambda: pipe.read(65536), b""):
-            remaining = max(0, _MAX_CAPTURE - len(captured))
+            remaining = max(0, max_capture - len(captured))
             captured.extend(chunk[:remaining])
             truncated |= len(chunk) > remaining
 
     with tempfile.TemporaryFile() as stdin:
-        stdin.write(json.dumps([command, env or {}]).encode())
+        stdin.write(json.dumps(payload).encode())
         stdin.seek(0)
         with subprocess.Popen(
             command_args, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
@@ -86,7 +113,7 @@ def execute_isolated_command(
                 reader.join(timeout=2)
     output = captured.decode("utf-8", errors="replace").strip()
     if truncated:
-        output += "\n[output truncated at 1 MiB]"
+        output += f"\n[output truncated at {max_capture // (1024 * 1024)} MiB]"
     if exit_code != 0:
         return f"{output}\nExit Code: {exit_code}".strip()
     return output or "(no output)"

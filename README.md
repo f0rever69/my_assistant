@@ -97,6 +97,8 @@ TUI 中使用 `/workspace` 打开选择器，或使用下面的命令管理工�
 
 默认忽略规则始终保护 `.env`、私钥、SSH 配置等敏感路径，自定义 `ignored_patterns` 只增加保护。Shell 和网络开关默认关闭，`--workspace-shell`、`--workspace-network` 会显式开启并保存对应策略。
 
+在 Docker 隔离模式下，`network_enabled: true` 允许工作区使用已配置的 Bing `web_search` 和 Jina `web_fetch` 查询公开资料。也可以在 TUI 输入 `/workspace policy "项目名称" {"network_enabled": true}` 开启。两个工具由宿主机执行，Bash 的容器网络仍由 `sandbox.network.mode` 控制。搜索词会发送给搜索服务，网页 URL 会发送给 Jina。
+
 每个线程和结构化任务都绑定工作区 ID、根路径及根目录指纹。恢复时如果当前工作区不匹配、注册被删除、根目录被替换或策略已变化，历史记录仍可查看，但模型调用和文件动作会被拒绝；系统不会按同名目录自动改绑。跨工作区复制只能通过 `/workspace export <relative-path>` 生成文本快照，再在目标工作区执行 `/workspace reference <export-id>`，快照会以不可信数据引用写入目标线程，不开放源工作区的实时路径、索引或任务状态。
 
 当前配置使用 Docker AIO 沙箱。启动 Docker Desktop 的 Linux 容器引擎或本机 Docker Engine 28+ 后，可以运行 `uv run my_assistant --workspace <目录> --workspace-shell`。首次需要准备配置中指定的 AIO 镜像和网络代理镜像，Provider 负责创建和回收容器。模型调用和运行记录由宿主机上的 Harness 管理。
@@ -118,6 +120,8 @@ Python 嵌入式调用可使用 `client.refresh_workspace_copy(thread_id, worksp
 
 一次审阅多个文件时，运行 `/workspace review`，查看增删改清单及已记录的任务验收，选中文件后点「写回选中」。程序在第一笔写入前核对所有选中文件的原稿、候选稿和基线。冲突项需用 `/workspace conflicts` 单独处理。写回逐个完成，出现磁盘或并发错误时停止后续操作，并显示完成的文件和备份路径。删除项也会保存原文件备份。
 
+Docker 隔离工作区内，`write_file` 和 `str_replace` 对持久化的 workspace 与 outputs 文件记录独立的写入事务。中断后可用 `/writes list` 检查、`/writes continue` 继续待写事务，或用 `/writes rollback <操作ID>` 恢复旧内容。恢复需要原工作区策略、对应的挂载目录和可用的 Docker 引擎。容器副本的事务完成后，仍需审阅才能写回真实工作区。Bash 内部修改和其他临时文件仍按普通沙箱操作处理。
+
 也可以用 `/workspace diff <相对路径>` 查看文本差异和 SHA-256，再用 `/workspace apply <相对路径> <SHA-256>` 单独写回新增或修改的文件。文件写回事务可通过现有文件恢复流程查看。
 
 文件工具回执会包含 `storage_scope`、`sync_status`、虚拟路径及对应本地路径：写入 Workspace 副本标为 `sandbox_workspace_copy / pending_apply`，本地直接文件操作标为 `host_workspace / host_updated`，共享输出目录单独标为 `host_outputs`。Shell 成功只表示命令执行成功，不证明本地原文件已更新。这些位置事实同时进入结构化工具回执。
@@ -135,6 +139,8 @@ Python 嵌入式调用可使用 `client.refresh_workspace_copy(thread_id, worksp
 ## 个人知识库问答
 
 先选择工作区内的资料目录，再建立索引。索引按中文 BM25 返回带文件版本和位置的段落。支持 UTF-8 Markdown、TXT、文本型 PDF、DOCX。扫描件会报告没有可提取文字；更新或删除资料后重新运行 `index` 即可刷新，省略 `--source` 会继续使用上次选定的目录。
+
+检索优先匹配共同出现的核心词，候选不足时再放宽匹配，并按正文词项覆盖和相近程度重排。按标题、条款或段落切分，长段落优先在句尾断开，单块最多 400 字符。问答最多采用 8 块，其中最多 2 块可用于补充同节的相邻例外或同段的延续文字。旧版索引需要在原 Workspace 下重新运行 `kb index`，已有 `--mock` 文件中的旧块 ID 也需要用刷新后的 `kb search` 结果替换。
 
 ```powershell
 uv run my_assistant kb --workspace D:\projects\my-project index --source docs

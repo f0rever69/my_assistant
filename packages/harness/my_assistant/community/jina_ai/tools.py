@@ -1,8 +1,9 @@
 import asyncio
+from urllib.parse import urlparse
 
 from langchain.tools import tool
-
 from my_assistant.community.jina_ai.jina_client import JinaClient
+from my_assistant.community.url_safety import validate_public_http_url
 from my_assistant.config import get_app_config
 from my_assistant.utils.readability import ReadabilityExtractor
 
@@ -52,6 +53,16 @@ async def web_fetch_tool(url: str) -> str:
     Args:
         url: The URL to fetch the contents of.
     """
+    try:
+        target = urlparse(url)
+        if target.username is not None or target.password is not None:
+            return "Error: Web fetch does not accept URLs containing credentials"
+        url_error = await asyncio.to_thread(validate_public_http_url, url)
+    except ValueError:
+        return "Error: Invalid web fetch URL"
+    if url_error:
+        return url_error
+
     jina_client = JinaClient()
     timeout = 10
     proxy = None

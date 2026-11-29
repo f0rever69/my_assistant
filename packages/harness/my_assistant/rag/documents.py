@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import os
+import re
 import stat
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,12 +15,22 @@ from my_assistant.config.workspace import Workspace
 from my_assistant.workspace_changes.scanner import is_sensitive_workspace_path
 
 SUFFIXES = {".txt", ".md", ".pdf", ".docx"}
-EXTRACTOR_VERSION = "1"
+EXTRACTOR_VERSION = "2"
 MAX_FILE_BYTES = 8 * 1024 * 1024
 MAX_TEXT_CHARS = 250_000
-MAX_CHUNK_CHARS = 750
+MAX_CHUNK_CHARS = 400
+_PREFERRED_BREAK_AFTER = 250
 MAX_PAGES = 100
 _WORD_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+_ORDINAL = r"[一二三四五六七八九十百零〇0-9]+"
+_SECTION = re.compile(rf"^\s*(?:#{{1,6}}\s+|第{_ORDINAL}[编章节])")
+_CLAUSE = re.compile(
+    rf"^\s*(?:第{_ORDINAL}[条款项]|[（(]{_ORDINAL}[）)]|{_ORDINAL}(?:[、．]|\.\s+))"
+)
+_SENTENCE_END = re.compile(r"[。！？!?；;\n]")
+_QUALIFICATION = re.compile(
+    r"^\s*(?:[-*]\s*)?(?:但|例外|特殊情况|特殊情形|如遇|如果|若|除.{1,30}外|经.{1,24}(?:批准|同意))"
+)
 
 
 class DocumentError(ValueError):
@@ -30,6 +41,12 @@ class DocumentError(ValueError):
 class Passage:
     location: str
     text: str
+    section: int = 0
+    block: int = 0
+
+
+def starts_with_qualification(text: str) -> bool:
+    return _QUALIFICATION.match(_CLAUSE.sub("", text, count=1)) is not None
 
 
 def source_path(workspace: Workspace, relative: str | Path) -> Path:
@@ -76,14 +93,21 @@ def _text_paragraphs(text: str) -> list[Passage]:
     passages = []
     lines = []
     start = 1
+    section = 0
     for number, line in enumerate([*text.split("\n"), ""], 1):
+        new_section = _SECTION.match(line) is not None
         if lines and (
             not line.strip()
             or line.startswith("#")
-            or sum(map(len, lines)) >= MAX_CHUNK_CHARS
+            or new_section
+            or _CLAUSE.match(line)
         ):
-            passages.append(Passage(f"行 {start}–{number - 1}", "\n".join(lines)))
+            passages.append(
+                Passage(f"行 {start}–{number - 1}", "\n".join(lines), section)
+            )
             lines = []
+        if new_section:
+            section += 1
         if line.strip():
             if not lines:
                 start = number
@@ -104,7 +128,7 @@ def _pdf_pages(raw: bytes) -> list[Passage]:
         if page_number > MAX_PAGES:
             raise DocumentError("too_many_pdf_pages")
         passages.extend(
-            Passage(f"第 {page_number} 页", item.get_text())
+            Passage(f"第 {page_number} 页", item.get_text(), page_number)
             for item in page
             if isinstance(item, LTTextContainer)
         )
@@ -121,13 +145,43 @@ def _docx_paragraphs(raw: bytes) -> list[Passage]:
         if member.file_size > MAX_FILE_BYTES:
             raise DocumentError("docx_xml_too_large")
         root = fromstring(archive.read(member))
-    return [
-        Passage(
-            f"第 {number} 段",
-            "".join(node.text or "" for node in paragraph.iter(f"{_WORD_NS}t")),
-        )
-        for number, paragraph in enumerate(root.iter(f"{_WORD_NS}p"), 1)
-    ]
+    passages = []
+    section = 0
+    for number, paragraph in enumerate(root.iter(f"{_WORD_NS}p"), 1):
+        text = "".join(node.text or "" for node in paragraph.iter(f"{_WORD_NS}t"))
+        style = paragraph.find(f"{_WORD_NS}pPr/{_WORD_NS}pStyle")
+        style_name = style.get(f"{_WORD_NS}val", "") if style is not None else ""
+        if style_name.casefold().startswith(("heading", "标题")) or _SECTION.match(
+            text
+        ):
+            section += 1
+        passages.append(Passage(f"第 {number} 段", text, section))
+    return passages
+
+
+def _chunk_passages(passages: list[Passage]) -> list[Passage]:
+    chunks = []
+    for block, passage in enumerate(passages):
+        start = 0
+        while start < len(passage.text):
+            end = min(start + MAX_CHUNK_CHARS, len(passage.text))
+            if end < len(passage.text):
+                end = max(
+                    (
+                        match.end()
+                        for match in _SENTENCE_END.finditer(
+                            passage.text, start + _PREFERRED_BREAK_AFTER - 1, end
+                        )
+                    ),
+                    default=end,
+                )
+            fragment = passage.text[start:end]
+            if fragment.strip():
+                chunks.append(
+                    Passage(passage.location, fragment, passage.section, block)
+                )
+            start = end
+    return chunks
 
 
 def extract_passages(suffix: str, raw: bytes) -> list[Passage]:
@@ -154,12 +208,7 @@ def extract_passages(suffix: str, raw: bytes) -> list[Passage]:
 
     if sum(len(item.text) for item in passages) > MAX_TEXT_CHARS:
         raise DocumentError("extracted_text_too_large")
-    chunks = [
-        Passage(item.location, item.text[start : start + MAX_CHUNK_CHARS])
-        for item in passages
-        for start in range(0, len(item.text), MAX_CHUNK_CHARS)
-        if item.text[start : start + MAX_CHUNK_CHARS].strip()
-    ]
+    chunks = _chunk_passages(passages)
     if not chunks:
         raise DocumentError("no_extractable_text")
     return chunks

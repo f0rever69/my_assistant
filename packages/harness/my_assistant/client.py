@@ -71,6 +71,7 @@ from my_assistant.config.extensions_config import (
 )
 from my_assistant.config.paths import get_paths
 from my_assistant.config.subagent_runtime_config import SubagentRuntimeConfig
+from my_assistant.config.workspace import Workspace
 from my_assistant.models import create_chat_model
 from my_assistant.runtime import CheckpointStateAccessor
 from my_assistant.runtime.checkpoint_mode import (
@@ -516,10 +517,12 @@ class MyAssistantClient(WorkspaceClientMixin, WorkflowClientMixin):
             "max_total_subagents", self._app_config.subagents.max_total_per_run
         )
 
-        tools = self._get_tools(
-            model_name=model_name, subagent_enabled=subagent_enabled
-        )
         workspace = cfg.get("workspace")
+        tools = self._get_tools(
+            model_name=model_name,
+            subagent_enabled=subagent_enabled,
+            workspace=Workspace.from_context(workspace),
+        )
         if isinstance(workspace, Mapping):
             shell_enabled = workspace.get("shell_enabled") is True
             network_enabled = workspace.get("network_enabled") is True
@@ -676,12 +679,16 @@ class MyAssistantClient(WorkspaceClientMixin, WorkflowClientMixin):
         )
 
     @staticmethod
-    def _get_tools(*, model_name: str | None, subagent_enabled: bool):
+    def _get_tools(
+        *, model_name: str | None, subagent_enabled: bool, workspace: Workspace | None = None
+    ):
         """Lazy import to avoid circular dependency at module level."""
         from my_assistant.tools import get_available_tools
 
         return get_available_tools(
-            model_name=model_name, subagent_enabled=subagent_enabled
+            model_name=model_name,
+            subagent_enabled=subagent_enabled,
+            workspace=workspace,
         )
 
     @staticmethod
@@ -1101,8 +1108,10 @@ class MyAssistantClient(WorkspaceClientMixin, WorkflowClientMixin):
         """List durable file-write transactions for one thread."""
         validate_thread_id(thread_id)
         self.check_thread_workspace(thread_id, workspace=workspace)
+        from my_assistant.sandbox.exceptions import SandboxError
         from my_assistant.sandbox.file_transactions import (
             ACTIVE_STATUSES,
+            FileTransactionError,
             FileTransactionStore,
             transaction_root,
         )
@@ -1124,12 +1133,18 @@ class MyAssistantClient(WorkspaceClientMixin, WorkflowClientMixin):
                 thread_id,
                 exc_info=True,
             )
-        return [
-            store.reconcile(item).to_dict()
-            if item.status in ACTIVE_STATUSES
-            else item.to_dict()
-            for item in store.list()
-        ]
+        operations = []
+        with store:
+            for item in store.list():
+                try:
+                    if item.status in ACTIVE_STATUSES:
+                        item = store.reconcile(item)
+                    operations.append(item.to_dict())
+                except (OSError, FileTransactionError, SandboxError) as exc:
+                    if item.docker_scope is None:
+                        raise
+                    operations.append({**item.to_dict(), "error": f"Docker recovery pending: {exc}"})
+        return operations
 
     def rollback_file_write_operation(
         self,
@@ -1153,7 +1168,8 @@ class MyAssistantClient(WorkspaceClientMixin, WorkflowClientMixin):
             thread_id,
             workspace=workspace,
         )
-        return store.rollback(operation_id).to_dict()
+        with store:
+            return store.rollback(operation_id).to_dict()
 
     def undo_latest_file_write(
         self, thread_id: str, *, workspace: Mapping[str, Any] | None = None
@@ -1176,7 +1192,8 @@ class MyAssistantClient(WorkspaceClientMixin, WorkflowClientMixin):
         if not candidates:
             raise ValueError("There is no committed file write to undo")
         latest = max(candidates, key=lambda item: (item.created_at, item.operation_id))
-        return store.rollback(latest.operation_id).to_dict()
+        with store:
+            return store.rollback(latest.operation_id).to_dict()
 
     def abandon_file_write_operation(
         self,

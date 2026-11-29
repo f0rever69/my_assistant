@@ -147,14 +147,19 @@ class KnowledgeService:
         self, trace_id: str, question: str, variants: tuple[str, ...], report: dict
     ) -> Answer:
         start = perf_counter()
-        revision, hits = self.index.search(question, variants=variants)
-        hits = hits[:8]
+        revision, hits, related = self.index.search_for_answer(
+            question, variants=variants
+        )
         report["revision"] = revision
         report["candidates"] = [hit.chunk_id for hit in hits]
         report["stages_ms"]["search"] = round((perf_counter() - start) * 1000)
         if not hits:
             return Answer(trace_id, ())
 
+        source_ids = {
+            path: f"D{number}"
+            for number, path in enumerate(dict.fromkeys(hit.path for hit in hits), 1)
+        }
         start = perf_counter()
         try:
             draft = self.model.extract(
@@ -163,6 +168,7 @@ class KnowledgeService:
                     "passages": [
                         {
                             "chunk_id": hit.chunk_id,
+                            "source": source_ids[hit.path],
                             "location": hit.location,
                             "text": hit.text,
                         }
@@ -179,10 +185,6 @@ class KnowledgeService:
         verifier = CitationVerifier(self.index, hits)
         findings = []
         evidence_by_claim = {}
-        source_ids = {
-            path: f"D{number}"
-            for number, path in enumerate(dict.fromkeys(hit.path for hit in hits), 1)
-        }
         batch = []
         for topic in draft.topics:
             question_label = (
@@ -222,7 +224,15 @@ class KnowledgeService:
                                     "source": source_ids[item.hit.path],
                                     "location": item.hit.location,
                                     "quote": item.quote,
-                                    "context": item.hit.text,
+                                    "context": "\n\n".join(
+                                        [item.hit.text]
+                                        + [
+                                            f"Nearby passage {neighbor.chunk_id} ({neighbor.location})\n{neighbor.text}"
+                                            for neighbor in related.get(
+                                                item.hit.chunk_id, ()
+                                            )
+                                        ]
+                                    ),
                                 }
                                 for key, item in evidence.items()
                             ],

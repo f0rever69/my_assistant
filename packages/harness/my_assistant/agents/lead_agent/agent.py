@@ -1087,6 +1087,7 @@ def _assemble_lead_agent(
     config: RunnableConfig, *, app_config: AppConfig
 ) -> LeadAgentAssembly:
     # Lazy import to avoid circular dependency
+    from my_assistant.config.workspace import Workspace
     from my_assistant.tools import get_available_tools
     from my_assistant.tools.builtins import setup_agent, update_agent
     from my_assistant.tools.builtins.tool_search import (
@@ -1097,6 +1098,7 @@ def _assemble_lead_agent(
     from my_assistant.tools.conversation import CONVERSATION_READER_CONTEXT_KEY
 
     cfg = _get_runtime_config(config)
+    workspace = Workspace.from_context(cfg.get("workspace"))
     resolved_app_config = app_config
     mode = (config.get("configurable", {}) or {}).get(
         INTERNAL_CHECKPOINT_MODE_KEY,
@@ -1276,6 +1278,7 @@ def _assemble_lead_agent(
             model_name=model_name,
             subagent_enabled=subagent_enabled,
             app_config=resolved_app_config,
+            workspace=workspace,
         ) + [setup_agent]
         configured_tools = raw_tools
         if non_interactive:
@@ -1419,6 +1422,7 @@ def _assemble_lead_agent(
         include_conversation_reader=callable(cfg.get(CONVERSATION_READER_CONTEXT_KEY))
         and not bool(cfg.get("is_subagent")),
         app_config=resolved_app_config,
+        workspace=workspace,
     )
     configured_tools = raw_tools + extra_tools
     if non_interactive:

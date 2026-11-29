@@ -117,7 +117,9 @@ def _walk(root: Path, workspace: Workspace | None = None):
             and (workspace is None or not workspace.is_ignored(current / name))
         ]
         for name in sorted(filenames):
-            if name.casefold() in _PRIVATE_DIRS:
+            if name.casefold() in _PRIVATE_DIRS or (
+                name.startswith(".my-assistant-write-") and name.endswith(".tmp")
+            ):
                 continue
             path = current / name
             mode = path.lstat()

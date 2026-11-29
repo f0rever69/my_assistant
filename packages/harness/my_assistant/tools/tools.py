@@ -5,7 +5,11 @@ from langchain.tools import BaseTool
 
 from my_assistant.config import get_app_config
 from my_assistant.config.app_config import AppConfig
-from my_assistant.constants import CONVERSATION_TOOL_USE
+from my_assistant.config.workspace import Workspace
+from my_assistant.constants import (
+    CONVERSATION_TOOL_USE,
+    WORKSPACE_WEB_READ_METADATA_KEY,
+)
 from my_assistant.mcp.tasks.runtime import is_mcp_task_runtime_available
 from my_assistant.reflection import resolve_variable
 from my_assistant.sandbox.security import is_host_bash_allowed
@@ -38,6 +42,13 @@ SUBAGENT_TOOLS = [
     task_tool,
     # task_status_tool is no longer exposed to LLM (backend handles polling internally)
 ]
+
+# Match the configured implementation as well as the name. An unrelated
+# plugin named web_fetch must not gain host access in an isolated run.
+_WORKSPACE_WEB_READERS = {
+    ("web_search", "my_assistant.community.bing_search.tools:web_search_tool"),
+    ("web_fetch", "my_assistant.community.jina_ai.tools:web_fetch_tool"),
+}
 
 
 def _is_host_bash_tool(tool: object) -> bool:
@@ -79,6 +90,7 @@ def get_available_tools(
     include_upload_tool: bool = True,
     include_conversation_reader: bool = False,
     app_config: AppConfig | None = None,
+    workspace: Workspace | None = None,
 ) -> list[BaseTool]:
     """Get all available tools from config.
 
@@ -97,6 +109,8 @@ def get_available_tools(
         include_conversation_reader: Allow the configured conversation reader
             only when the host provides its authorized runtime capability.
             Defaults to false for embedded callers and subagents.
+        workspace: Workspace policy for allowing dedicated web readers alongside
+            isolated file tools. Omission keeps host readers out of isolated runs.
 
     Returns:
         List of available tools.
@@ -104,11 +118,17 @@ def get_available_tools(
     config = app_config or get_app_config()
     tool_configs = [tool for tool in config.tools if groups is None or tool.group in groups]
     isolate_workspace = getattr(getattr(config, "sandbox", None), "isolate_workspace", False)
+    web_readers = (
+        _WORKSPACE_WEB_READERS
+        if workspace is not None and workspace.network_enabled is True
+        else set()
+    )
     if isolate_workspace:
         tool_configs = [
             tool for tool in tool_configs
             if tool.use.startswith(("my_assistant.sandbox.tools:", "my_assistant.sandbox.workspace_search:"))
             or tool.use == CONVERSATION_TOOL_USE
+            or (tool.name, tool.use) in web_readers
         ]
     if not include_conversation_reader:
         tool_configs = [tool for tool in tool_configs if tool.use != CONVERSATION_TOOL_USE]
@@ -132,7 +152,13 @@ def get_available_tools(
                 cfg.use,
             )
 
-    loaded_tools = [_ensure_sync_invocable_tool(t) for _, t in loaded_tools_raw]
+    loaded_tools = []
+    for cfg, loaded in loaded_tools_raw:
+        if isolate_workspace and (cfg.name, cfg.use) in web_readers:
+            loaded = loaded.model_copy(
+                update={"metadata": {**(loaded.metadata or {}), WORKSPACE_WEB_READ_METADATA_KEY: True}}
+            )
+        loaded_tools.append(_ensure_sync_invocable_tool(loaded))
 
     # Conditionally add tools based on config
     builtin_tools = BUILTIN_TOOLS.copy()
