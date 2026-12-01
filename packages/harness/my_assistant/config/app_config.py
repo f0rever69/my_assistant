@@ -35,6 +35,7 @@ from my_assistant.config.rag_config import RagConfig
 from my_assistant.config.read_before_write_config import ReadBeforeWriteConfig
 from my_assistant.config.reload_boundary import format_field_description
 from my_assistant.config.run_events_config import RunEventsConfig
+from my_assistant.config.prompt_security_config import PromptSecurityConfig
 from my_assistant.config.runtime_paths import existing_project_file
 from my_assistant.config.safety_finish_reason_config import SafetyFinishReasonConfig
 from my_assistant.config.sandbox_config import SandboxConfig
@@ -271,6 +272,7 @@ class AppConfig(BaseModel):
     read_before_write: ReadBeforeWriteConfig = Field(default_factory=ReadBeforeWriteConfig, description="Read-before-write file gate middleware configuration")
     projects: ProjectsConfig = Field(default_factory=ProjectsConfig, description="User projects configuration (instructions injection, shelf index, trash retention)")
     safety_finish_reason: SafetyFinishReasonConfig = Field(default_factory=SafetyFinishReasonConfig, description="Provider safety-filter finish_reason interception middleware configuration")
+    prompt_security: PromptSecurityConfig = Field(default_factory=PromptSecurityConfig)
     model_config = ConfigDict(extra="allow")
     database: DatabaseConfig = Field(
         default_factory=DatabaseConfig,

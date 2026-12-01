@@ -9,6 +9,7 @@ from dataclasses import dataclass, replace
 from time import perf_counter
 from typing import Literal
 
+from my_assistant.config.prompt_security_config import PromptSecurityConfig
 from my_assistant.trace_context import ensure_trace_context
 
 from .evidence import (
@@ -94,10 +95,11 @@ def _safe_label(value: str) -> str:
 
 
 class KnowledgeService:
-    def __init__(self, index: KnowledgeIndex, model: EvidenceModel, *, audit=None):
+    def __init__(self, index: KnowledgeIndex, model: EvidenceModel, *, audit=None, prompt_security: PromptSecurityConfig | None = None):
         self.index = index
         self.model = model
         self.audit = audit
+        self.prompt_security = prompt_security or PromptSecurityConfig()
 
     def ask(
         self,
@@ -108,6 +110,13 @@ class KnowledgeService:
     ) -> Answer:
         if not question.strip() or len(question) > 500:
             raise ValueError("Question must contain 1–500 characters")
+        from my_assistant.agents.middlewares.prompt_security_middleware import (
+            input_rejection,
+        )
+
+        for text in (question, *variants):
+            if reason := input_rejection(text, self.prompt_security):
+                raise ValueError(reason)
         if mode not in {"strict", "annotate"}:
             raise ValueError("Unknown knowledge base output mode")
         with ensure_trace_context() as trace_id:

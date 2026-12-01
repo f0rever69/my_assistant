@@ -289,10 +289,12 @@ def test_local_cli_uses_docker_workspace(workspace, monkeypatch, capsys, network
     import ipaddress
 
     from langchain_core.language_models.fake_chat_models import (
+        FakeListChatModel,
         FakeMessagesListChatModel,
     )
     from langchain_core.messages import AIMessage, ToolMessage
     from my_assistant import client as client_module
+    from my_assistant.agents.middlewares.prompt_security_middleware import PromptInputSecurityMiddleware
     from my_assistant.community import url_safety
     from my_assistant.community.bing_search import tools as search_tools
     from my_assistant.community.jina_ai.jina_client import JinaClient
@@ -317,6 +319,7 @@ def test_local_cli_uses_docker_workspace(workspace, monkeypatch, capsys, network
     monkeypatch.setattr(search_tools, "_search_with_fallback", search)
     monkeypatch.setattr(JinaClient, "crawl", crawl)
     monkeypatch.setattr(url_safety, "resolve_host_addresses", lambda host: [ipaddress.ip_address("93.184.216.34")])
+    monkeypatch.setattr(PromptInputSecurityMiddleware, "_classifier", lambda self: FakeListChatModel(responses=["ALLOW"]))
 
     class ScriptedModel(FakeMessagesListChatModel):
         def bind_tools(self, tools, **kwargs):
@@ -450,8 +453,8 @@ def test_local_cli_uses_docker_workspace(workspace, monkeypatch, capsys, network
             compared = session.client.compare_workspace_file(thread, context, batch[0].path, expected_token=batch[0].token)
             assert compared.original is None and compared.candidate.read_text(encoding="utf-8") == "cli result"
             result = session.client.apply_workspace_review(thread, context, {batch[0].path: batch[0].token})
+            assert result["error"] is None, result["error"]
             assert [item["status"] for item in result["applied"]] == ["host_updated"]
-            assert result["error"] is None
             assert (workspace.root / "docs" / "cli.txt").read_text(
                 encoding="utf-8"
             ) == "cli result"

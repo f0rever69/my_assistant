@@ -641,7 +641,8 @@ def build_middlewares(
     # auditing and sandbox acquisition). Unknown tools fail closed in preview.
     # Preserve InputSanitization as the outermost model wrapper. The workflow
     # stamps its own policy-denial receipts before all effectful tool layers.
-    middlewares.insert(1, TaskWorkflowMiddleware(receipts_enabled=resolved_app_config.verification.receipts_enabled))
+    workflow_index = 2 if resolved_app_config.prompt_security.enabled else 1
+    middlewares.insert(workflow_index, TaskWorkflowMiddleware(receipts_enabled=resolved_app_config.verification.receipts_enabled))
 
     from my_assistant.agents.middlewares.file_delivery_middleware import (
         WorkspaceDeliveryMiddleware,
@@ -649,7 +650,7 @@ def build_middlewares(
 
     # after_agent hooks run in reverse order: the verified file status is the
     # final visible message, including ordinary turns without a TaskState.
-    middlewares.insert(1, WorkspaceDeliveryMiddleware(resolved_app_config))
+    middlewares.insert(workflow_index, WorkspaceDeliveryMiddleware(resolved_app_config))
 
     # Always inject current date (and optionally memory) as <system-reminder> into the
     # first HumanMessage to keep the system prompt fully static for prefix-cache reuse.
@@ -835,6 +836,10 @@ def build_middlewares(
     )
 
     middlewares.append(SystemMessageCoalescingMiddleware())
+    if resolved_app_config.prompt_security.enabled:
+        from my_assistant.agents.middlewares.prompt_security_middleware import PromptOutputSecurityMiddleware
+
+        middlewares.append(PromptOutputSecurityMiddleware(resolved_app_config.prompt_security))
 
     # Add SubagentLimitMiddleware to truncate excess parallel task calls
     subagent_enabled = cfg.get("subagent_enabled", False)

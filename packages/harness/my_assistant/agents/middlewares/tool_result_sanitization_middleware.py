@@ -12,15 +12,14 @@ have it reach the model as authoritative framework context.
 This middleware narrows that gap by applying the *same* structural
 neutralization (``neutralize_untrusted_tags``) to the results of the first-party
 network tools, so a fetched ``<system-reminder>`` is escaped to
-``&lt;system-reminder&gt;`` exactly like it would be in direct user input. It
-deliberately targets only the remote-content tools: local tool output (bash,
-file reads) is left untouched so legitimate code/log content is never mangled.
+``&lt;system-reminder&gt;`` exactly like it would be in direct user input.
 
 Scope: the built-in network tools are matched by name
 (``_REMOTE_CONTENT_TOOL_NAMES``), and MCP-sourced tools are matched by their
 ``my_assistant_mcp`` metadata tag (third-party remote code, untrusted by default).
-Local tool output (bash, file reads) is left untouched so legitimate code/log
-content is never mangled.
+The prompt security policy additionally escapes reserved tags in model-bound
+copies of local file and command results. Their stored and displayed values
+are preserved.
 """
 
 from __future__ import annotations
@@ -32,6 +31,7 @@ from typing import override
 
 from langchain.agents import AgentState
 from langchain.agents.middleware import AgentMiddleware
+from langchain.agents.middleware.types import ModelRequest, ModelResponse
 from langchain_core.messages import ToolMessage
 from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.types import Command
@@ -62,6 +62,7 @@ _REMOTE_CONTENT_TOOL_NAMES: frozenset[str] = frozenset(
         "web_capture",
     }
 )
+_LOCAL_CONTENT_TOOL_NAMES = frozenset({"bash", "read_file", "ls", "grep", "glob", "workspace_search"})
 
 
 def _neutralize_content(content: object) -> object:
@@ -133,6 +134,31 @@ class ToolResultSanitizationMiddleware(AgentMiddleware[AgentState]):
     default. Neutralization only touches structural control tokens, so benign MCP
     content passes through unchanged.
     """
+
+    def __init__(self, *, sanitize_local_for_model: bool = False) -> None:
+        self._sanitize_local_for_model = sanitize_local_for_model
+
+    def release_policy_parameters(self) -> dict[str, object]:
+        return {"sanitize_local_for_model": self._sanitize_local_for_model}
+
+    def _model_request(self, request: ModelRequest) -> ModelRequest:
+        if not self._sanitize_local_for_model:
+            return request
+        messages = [
+            _sanitize_tool_message(message)
+            if isinstance(message, ToolMessage) and message.name in _LOCAL_CONTENT_TOOL_NAMES
+            else message
+            for message in request.messages
+        ]
+        return request.override(messages=messages)
+
+    @override
+    def wrap_model_call(self, request: ModelRequest, handler: Callable[[ModelRequest], ModelResponse]):
+        return handler(self._model_request(request))
+
+    @override
+    async def awrap_model_call(self, request: ModelRequest, handler: Callable[[ModelRequest], Awaitable[ModelResponse]]):
+        return await handler(self._model_request(request))
 
     def _should_sanitize(self, request: ToolCallRequest) -> bool:
         if request.tool_call.get("name") in _REMOTE_CONTENT_TOOL_NAMES:

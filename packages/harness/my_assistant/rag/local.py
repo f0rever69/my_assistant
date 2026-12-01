@@ -67,5 +67,8 @@ def open_service(
         else extraction
     )
     return KnowledgeService(
-        index, ChatEvidenceModel(extraction, verifier), audit=audit_log(index, config)
+        index,
+        ChatEvidenceModel(extraction, verifier, prompt_security=app.prompt_security),
+        audit=audit_log(index, config),
+        prompt_security=app.prompt_security,
     ), config

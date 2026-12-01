@@ -172,6 +172,7 @@ def _build_runtime_middlewares(
 ) -> list[AgentMiddleware]:
     """Build shared base middlewares for agent execution."""
     from my_assistant.agents.middlewares.input_sanitization_middleware import InputSanitizationMiddleware
+    from my_assistant.agents.middlewares.prompt_security_middleware import PromptInputSecurityMiddleware
     from my_assistant.agents.middlewares.llm_error_handling_middleware import LLMErrorHandlingMiddleware
     from my_assistant.agents.middlewares.thread_data_middleware import ThreadDataMiddleware
     from my_assistant.agents.middlewares.file_transaction_recovery_middleware import FileTransactionRecoveryMiddleware
@@ -191,8 +192,12 @@ def _build_runtime_middlewares(
     outer_wrappers: list[AgentMiddleware] = [
         InputSanitizationMiddleware(),
         ToolOutputBudgetMiddleware.from_app_config(app_config),
-        ToolResultSanitizationMiddleware(),
+        ToolResultSanitizationMiddleware(sanitize_local_for_model=app_config.prompt_security.enabled),
     ]
+    if app_config.prompt_security.enabled:
+        # Classify the genuine user turn once, at the lead graph. Subagents
+        # still apply deterministic input checks to their delegated text.
+        outer_wrappers.insert(1, PromptInputSecurityMiddleware(app_config, classify_intent=include_uploads))
 
     # Layer 2 — before_agent hooks that read/annotate thread-scoped data.
     thread_hooks: list[AgentMiddleware] = [
@@ -588,6 +593,10 @@ def build_subagent_runtime_middlewares(
     from my_assistant.agents.middlewares.system_message_coalescing_middleware import SystemMessageCoalescingMiddleware
 
     middlewares.append(SystemMessageCoalescingMiddleware())
+    if app_config.prompt_security.enabled:
+        from my_assistant.agents.middlewares.prompt_security_middleware import PromptOutputSecurityMiddleware
+
+        middlewares.append(PromptOutputSecurityMiddleware(app_config.prompt_security))
 
     from my_assistant_extension_api import AgentScope
 

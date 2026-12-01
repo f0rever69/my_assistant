@@ -845,6 +845,17 @@ projects:
   trash_retention_days: 30
 
 # ============================================================================
+# Prompt Security
+# ============================================================================
+prompt_security:
+  enabled: true
+  max_input_chars: 24000
+  intent_model: deepseek-flash
+  intent_timeout_seconds: 8
+  intent_fail_closed: true
+  review_output: true
+
+# ============================================================================
 # Provider Safety Termination Configuration
 # ============================================================================
 # Intercept AIMessages where the provider stopped generation for safety reasons

@@ -55,6 +55,12 @@ strict providers reject.
 2. **ToolOutputBudgetMiddleware** - Caps model-bound tool output per app config. Externalizes oversized results to `tool_output.storage_subdir` (default `.tool-results`, constant `TOOL_RESULTS_DIRNAME`) under thread outputs, leaving a typed synopsis + `read_file` reference. These process-feedback files are excluded from workspace-change scans and delivery verification. `wrap_model_call` elides successful `write_file` content only in model-bound requests (#5328) after a later successful same-path `read_file`/`write_file`/`str_replace`; the on-disk file becomes the reference. Preserves the newest `keep_recent_writes` writes. Pairs call occurrences via `tool_call_args.pair_tool_call_results` and rewrites through shared `tool_call_args` helpers; controls: `elide_superseded_writes`, `superseded_write_min_chars`.
 3. **ToolResultSanitizationMiddleware** - Neutralizes framework/injection tags (e.g. `<system-reminder>`) and boundary markers in *remote-content* tool results (`web_fetch`/`web_search`/`image_search`/`web_capture`) so attacker-controlled fetched pages cannot forge trusted framework context. Mirrors `InputSanitizationMiddleware`'s user-input guardrail for the other untrusted-content entry point; sits inner of `ToolOutputBudgetMiddleware` (neutralizes the raw output, then the budget truncates). Local tool output (bash/read_file) is left untouched. Scope is a name-based allowlist for the first-party web tools, plus every MCP-sourced tool via its `my_assistant_mcp` metadata tag, so an MCP server naming its fetcher `fetch_url` is still covered
 
+   Prompt security additionally projects escaped local file and command results
+   into the model request. The checkpoint and UI keep the original local tool
+   result. Prompt admission runs before the workload hooks. Output review
+   runs after system-message coalescing and tags the provider call `nostream`
+   so checked text reaches the graph checkpoint before user-facing publication.
+
    Result-rewriting middlewares between the raw callable boundary and the
    model-visible result append a declared entry to
    `additional_kwargs["my_assistant_tool_transforms"]` via

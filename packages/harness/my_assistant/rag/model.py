@@ -7,6 +7,8 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Protocol
 
+from my_assistant.config.prompt_security_config import PromptSecurityConfig
+
 from .evidence import Draft, Judgments, StrictModel
 
 _EXTRACT = """Extract atomic claims that answer the user's question based on the supplied passages.
@@ -33,12 +35,12 @@ class EvidenceModel(Protocol):
 
 
 class ChatEvidenceModel:
-    def __init__(self, chat, verifier=None):
+    def __init__(self, chat, verifier=None, *, prompt_security: PromptSecurityConfig | None = None):
         self.chat = chat
         self.verifier = verifier if verifier is not None else chat
+        self.prompt_security = prompt_security or PromptSecurityConfig()
 
-    @staticmethod
-    def _invoke(chat, instructions: str, payload: dict, schema: type[StrictModel]):
+    def _invoke(self, chat, instructions: str, payload: dict, schema: type[StrictModel]):
         from langchain_core.messages import HumanMessage, SystemMessage
         from langsmith import tracing_context
 
@@ -47,20 +49,24 @@ class ChatEvidenceModel:
             strip_markdown_code_fence,
         )
 
+        system_prompt = instructions + "\nJSON schema: " + json.dumps(schema.model_json_schema())
         with tracing_context(enabled=False):
             reply = chat.invoke(
                 [
-                    SystemMessage(
-                        instructions
-                        + "\nJSON schema: "
-                        + json.dumps(schema.model_json_schema())
-                    ),
+                    SystemMessage(system_prompt),
                     HumanMessage(json.dumps(payload, ensure_ascii=False)),
                 ]
             )
         text = strip_markdown_code_fence(extract_response_text(reply.content))
         if len(text) > 100_000:
             raise ValueError("Model response exceeds the size limit")
+        if self.prompt_security.enabled and self.prompt_security.review_output:
+            from my_assistant.agents.middlewares.prompt_security_middleware import (
+                contains_protected_output,
+            )
+
+            if contains_protected_output((text,), [system_prompt]):
+                raise ValueError("Knowledge response did not pass prompt security review")
         return schema.model_validate_json(text)
 
     def extract(self, payload: dict) -> Draft:
