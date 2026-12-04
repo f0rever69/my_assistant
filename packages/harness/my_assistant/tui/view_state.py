@@ -188,7 +188,7 @@ def reduce(state: ViewState, action: Action) -> ViewState:
     if isinstance(action, RunStarted):
         # New turn: no message is actively streaming yet (the client re-emits
         # prior messages first; those must not be treated as the active one).
-        return replace(state, streaming=True, streaming_id=None, streaming_anonymous_row_index=None)
+        return replace(state, streaming=True, streaming_id=None, streaming_anonymous_row_index=None, usage=None)
 
     if isinstance(action, RunEnded):
         return replace(

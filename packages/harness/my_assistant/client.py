@@ -1389,8 +1389,9 @@ class MyAssistantClient(WorkspaceClientMixin, WorkflowClientMixin):
 
         from my_assistant.agents.task_continuity.workflow import wants_preview
 
+        _, _, prior_state = self._workspace_state(thread_id)
         preview = kwargs.get("plan_preview") is True or wants_preview(message)
-        if preview or (self.get_task(thread_id).get("task") or {}).get("execution"):
+        if preview or (prior_state.get("task") or {}).get("execution"):
             config.setdefault("configurable", {})["is_plan_mode"] = True
 
         # Inject tracing callbacks and Langfuse trace metadata at the graph
@@ -1477,10 +1478,13 @@ class MyAssistantClient(WorkspaceClientMixin, WorkflowClientMixin):
         # arguments only parse once the message is complete, so their
         # tool_calls event is emitted from the values snapshot instead.
         pending_tool_call_ids: set[str] = set()
-        # The same message id carries identical cumulative ``usage_metadata``
-        # in both the final ``messages`` chunk and the values snapshot —
-        # count it only on whichever arrives first.
-        counted_usage_ids: set[str] = set()
+        # Values snapshots replay the thread history. Exclude historical
+        # responses, then count each new response once across both stream modes.
+        counted_usage_ids = {
+            msg.id
+            for msg in prior_state.get("messages") or ()
+            if isinstance(msg, AIMessage) and msg.id
+        }
         sent_additional_kwargs_by_id: dict[str, dict[str, Any]] = {}
         cumulative_usage: dict[str, int] = {
             "input_tokens": 0,

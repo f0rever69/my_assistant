@@ -1,29 +1,9 @@
-"""Middleware to inject dynamic context (memory, current date) as a system-reminder.
+"""Middleware to inject dynamic context outside the static system prompt.
 
 The system prompt is kept fully static for maximum prefix-cache reuse across users
-and sessions.  The current date is always injected.  Per-user memory is also injected
-when ``memory.injection_enabled`` is True in the app config.  Both are delivered once
-per conversation as a dedicated <system-reminder> SystemMessage inserted before the
-first user message (frozen-snapshot pattern).
-
-When a conversation spans midnight the middleware detects the date change and injects
-a lightweight date-update reminder as a separate SystemMessage before the current turn.
-This correction is persisted so subsequent turns on the new day see a consistent history
-and do not re-inject.
-
-Reminder format:
-
-    <system-reminder>
-    <memory>...</memory>
-
-    <current_date>2026-05-08, Friday</current_date>
-    </system-reminder>
-
-Date-update format:
-
-    <system-reminder>
-    <current_date>2026-05-09, Saturday</current_date>
-    </system-reminder>
+and sessions. The current date is injected as a SystemMessage on the first turn
+and on date changes. Each turn checks the current user-memory context when
+enabled, keeping a single hidden HumanMessage with the latest rendered content.
 
 By default the injected date follows the server's local timezone. Set the
 ``MY_ASSISTANT_DATE_TIMEZONE`` environment variable to an IANA timezone name (for
@@ -56,8 +36,10 @@ from my_assistant_extension_api import ContentKind, provenance_kwargs
 from langchain.agents.middleware import AgentMiddleware
 from langchain.agents.middleware.types import ModelCallResult, ModelRequest, ModelResponse
 from langchain_core.messages import HumanMessage, RemoveMessage, SystemMessage
+from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from langgraph.runtime import Runtime
 
+from my_assistant.agents.middlewares.message_utils import is_genuine_user_message
 from my_assistant.projects.context import build_project_context_message, is_project_context_message, pinned_project_snapshot, project_context_insertion_index, render_documents_block, render_project_block
 from my_assistant.runtime.context_keys import CURRENT_RUN_PRE_EXISTING_MESSAGE_IDS_KEY
 from my_assistant.runtime.user_context import resolve_runtime_user_id
@@ -76,6 +58,7 @@ _INJECT_TIMEOUT_SECONDS = 5.0
 
 _DATE_RE = re.compile(r"<current_date>([^<]+)</current_date>")
 _DYNAMIC_CONTEXT_REMINDER_KEY = "dynamic_context_reminder"
+_MEMORY_MESSAGE_ID_SUFFIX = "__memory"
 # Authoritative injected date, carried in additional_kwargs of the date
 # SystemMessage. Detection reads this instead of regex-parsing message content,
 # so it is never exposed to user-influenceable memory content.
@@ -209,10 +192,32 @@ def _extract_date(content: str) -> str | None:
 
 def is_dynamic_context_reminder(message: object) -> bool:
     """Return whether *message* is a hidden dynamic-context reminder."""
-    # DEPRECATED: HumanMessage reminders only exist in pre-PR checkpoints.
-    # Once all active checkpoints are migrated, the HumanMessage branch can be
-    # removed and this function can check SystemMessage exclusively.
     return isinstance(message, (HumanMessage, SystemMessage)) and bool(message.additional_kwargs.get(_DYNAMIC_CONTEXT_REMINDER_KEY))
+
+
+def _is_memory_message(message: object) -> bool:
+    return (
+        isinstance(message, HumanMessage)
+        and is_dynamic_context_reminder(message)
+        and bool(message.id and message.id.endswith(_MEMORY_MESSAGE_ID_SUFFIX))
+    )
+
+
+def _memory_version(content: str) -> str:
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+
+def _make_memory_message(message_id: str, content: str) -> HumanMessage:
+    # User-owned memory stays at role:user and never carries reminder_date.
+    return HumanMessage(
+        content=content,
+        id=message_id,
+        additional_kwargs={
+            "hide_from_ui": True,
+            _DYNAMIC_CONTEXT_REMINDER_KEY: True,
+            **provenance_kwargs(ContentKind.MEMORY, "dynamic_context_memory"),
+        },
+    )
 
 
 def _last_injected_date(messages: list) -> str | None:
@@ -321,32 +326,7 @@ class SubagentDateContextMiddleware(AgentMiddleware):
 
 
 class DynamicContextMiddleware(AgentMiddleware):
-    """Inject memory and current date as a SystemMessage <system-reminder>.
-
-    First turn
-    ----------
-    Prepends a full system-reminder (memory + date) to the first HumanMessage and
-    persists it (same message ID).  The first message is then frozen for the whole
-    session — its content never changes again, so the prefix cache can hit on every
-    subsequent turn.
-
-    Fallback (missed earlier injection)
-    -----------------------------------
-    If an earlier turn ended without any reminder (e.g. the async ``abefore_agent``
-    degraded path skipped injection on a timeout), the first-injection branch runs
-    on a history that already holds several turns.  The reminder then attaches to
-    the **last** user message instead: the ID-swap's ``{id}__user`` copy is
-    appended by ``add_messages``, so attaching to an earlier message would move
-    that stale prompt ahead of the current question and the model would answer
-    the old prompt as the current turn.
-
-    Midnight crossing
-    -----------------
-    If the conversation spans midnight, the current date differs from the date that
-    was injected earlier.  In that case a lightweight date-update reminder is prepended
-    to the **current** (last) HumanMessage and persisted.  Subsequent turns on the new
-    day see the corrected date in history and skip re-injection.
-    """
+    """Keep the thread's date reminder and user-memory snapshot current."""
 
     def __init__(
         self,
@@ -368,64 +348,43 @@ class DynamicContextMiddleware(AgentMiddleware):
         self._injected_memory_message_id: str | None = None
 
     def release_policy_parameters(self) -> dict[str, object]:
-        """Declare memory/date behavior and the shelf index's rendering caps.
-
-        ``memory_enabled`` gates the memory half of the injected context;
-        ``shelf_index_max_entries`` / ``shelf_index_max_bytes`` change the
-        model-visible ``<documents>`` block this middleware renders. All three
-        are model-visible policy, so the effective (post-config-resolution)
-        values are part of the assembly identity — runs under different
-        policies must not share a fingerprint.
-        """
+        """Declare memory/date behavior and the shelf index's rendering caps."""
         max_entries, max_bytes = self._shelf_index_limits()
         return {
             "current_date_timezone": _effective_date_timezone_name(),
             "memory_enabled": self._memory_enabled,
+            "memory_refresh": "per_run_content_sha256",
             "shelf_index_max_entries": max_entries,
             "shelf_index_max_bytes": max_bytes,
         }
 
-    def _build_full_reminder(self, runtime: Runtime | None = None) -> tuple[str, str | None]:
-        """Return (date_reminder, memory_block | None).
+    def _memory_injection_disabled(self) -> bool:
+        if not self._memory_enabled:
+            return True
+        if self._app_config is None:
+            return False
+        config = self._app_config.memory
+        return not config.enabled or not config.injection_enabled
 
-        Framework-owned data (date) is separated from user-owned data (memory)
-        so the downstream SystemMessage carries only framework authority and
-        memory stays at role:user — preventing untrusted content from gaining
-        system privilege (OWASP LLM01).
-        """
+    def _read_memory_context(self, runtime: Runtime | None) -> str | None:
+        """Render the current snapshot; None means the read failed temporarily."""
+        if self._memory_injection_disabled():
+            return ""
+
         from my_assistant.agents.lead_agent.prompt import _get_memory_context
 
-        injection_enabled = self._memory_enabled and (self._app_config.memory.injection_enabled if self._app_config else True)
-        memory_context = (
-            _get_memory_context(
-                self._agent_name,
-                app_config=self._app_config,
-                user_id=resolve_runtime_user_id(runtime),
-            )
-            if injection_enabled
-            else ""
+        context = _get_memory_context(
+            self._agent_name,
+            app_config=self._app_config,
+            user_id=resolve_runtime_user_id(runtime),
         )
-        current_date = _format_current_date()
-        date_reminder = _format_current_date_reminder(current_date)
-
-        memory_block = memory_context.strip() if memory_context else None
-
-        return date_reminder, memory_block
-
-    def _build_date_update_reminder(self) -> str:
-        return _format_current_date_reminder(_format_current_date())
+        return None if context is None else context.strip()
 
     def _disabled_memory_removals(self, messages: list) -> list[RemoveMessage]:
-        """Remove only frozen memory messages owned by this middleware."""
-        if self._memory_enabled:
+        """Remove previously injected memory on the async timeout path."""
+        if not self._memory_injection_disabled():
             return []
-
-        removals: list[RemoveMessage] = []
-        for message in messages:
-            message_id = str(message.id or "")
-            if isinstance(message, HumanMessage) and message_id.endswith("__memory") and is_dynamic_context_reminder(message):
-                removals.append(RemoveMessage(id=message_id))
-        return removals
+        return [RemoveMessage(id=message.id) for message in messages if _is_memory_message(message)]
 
     def _read_failures_are_fatal(self, *, allow_io: bool = True) -> bool | None:
         from my_assistant.agents.memory import memory_read_failures_are_fatal
@@ -489,17 +448,7 @@ class DynamicContextMiddleware(AgentMiddleware):
         )
 
         if memory_content:
-            messages.append(
-                HumanMessage(
-                    content=memory_content,
-                    id=f"{stable_id}__memory",
-                    additional_kwargs={
-                        "hide_from_ui": True,
-                        _DYNAMIC_CONTEXT_REMINDER_KEY: True,
-                        **provenance_kwargs(ContentKind.MEMORY, "dynamic_context_memory"),
-                    },
-                )
-            )
+            messages.append(_make_memory_message(f"{stable_id}{_MEMORY_MESSAGE_ID_SUFFIX}", memory_content))
 
         messages.append(
             HumanMessage(
@@ -515,53 +464,40 @@ class DynamicContextMiddleware(AgentMiddleware):
         messages = list(state.get("messages", []))
         if not messages:
             return None
-        memory_removals = self._disabled_memory_removals(messages)
 
+        previous_memory = [message for message in messages if _is_memory_message(message)]
+        current_memory = self._read_memory_context(runtime)
+        # A successful empty read removes the snapshot. A recoverable failure
+        # keeps the last known snapshot until a later turn can refresh it.
+        obsolete_memory = previous_memory if current_memory == "" else previous_memory[1:]
+        updates = [RemoveMessage(id=message.id) for message in obsolete_memory]
+        if current_memory and previous_memory:
+            primary = previous_memory[0]
+            if not isinstance(primary.content, str) or _memory_version(primary.content) != _memory_version(current_memory):
+                updates.append(_make_memory_message(primary.id, current_memory))
+
+        new_memory = current_memory if not previous_memory else None
         current_date = _format_current_date()
-        last_date = _last_injected_date(messages)
-        logger.debug(
-            "DynamicContextMiddleware._inject: msg_count=%d last_date=%r current_date=%r",
-            len(messages),
-            last_date,
-            current_date,
-        )
+        if current_date != _last_injected_date(messages):
+            # The ID swap appends the user copy. Select the latest prompt so
+            # an earlier unanswered turn cannot be moved to the end.
+            target = next((message for message in reversed(messages) if _is_user_injection_target(message)), None)
+            if target is not None:
+                date_reminder = _format_current_date_reminder(current_date)
+                updates.extend(self._make_reminder_and_user_messages(target, date_reminder, new_memory, reminder_date=current_date))
+                return {"messages": updates}
 
-        if last_date is None:
-            # ── First turn: inject full reminder as a SystemMessage ─────
-            #
-            # Scan from the end so the reminder attaches to the LAST user
-            # injection target.  Normally that is also the only message.  But
-            # when an earlier turn ended without any reminder — e.g. the async
-            # ``abefore_agent`` degraded path skipped injection on a timeout —
-            # history already holds multiple turns and the ID-swap's
-            # ``{id}__user`` copy is APPENDED by ``add_messages``; choosing an
-            # earlier message here would move the old first user prompt to the
-            # tail, ahead of the latest question, and the model would answer
-            # the stale first message as if it were the current turn.
-            target_idx = next((i for i in reversed(range(len(messages))) if _is_user_injection_target(messages[i])), None)
-            if target_idx is None:
-                return {"messages": memory_removals} if memory_removals else None
-            date_reminder, memory_block = self._build_full_reminder(runtime)
-            logger.info(
-                "DynamicContextMiddleware: injecting full reminder (has_memory=%s) into last HumanMessage id=%r",
-                memory_block is not None,
-                messages[target_idx].id,
-            )
-            result_msgs = self._make_reminder_and_user_messages(messages[target_idx], date_reminder, memory_block, reminder_date=current_date)
-            return {"messages": [*memory_removals, *result_msgs]}
+        if new_memory:
+            # The thread had no memory, but already has a date reminder. Insert
+            # the first snapshot before the latest user turn, preserving history.
+            for index in reversed(range(len(messages))):
+                message = messages[index]
+                if is_genuine_user_message(message) and not is_dynamic_context_reminder(message):
+                    stable_id = message.id or str(uuid.uuid4())
+                    memory = _make_memory_message(f"{stable_id}{_MEMORY_MESSAGE_ID_SUFFIX}", new_memory)
+                    return {"messages": [RemoveMessage(id=REMOVE_ALL_MESSAGES), *messages[:index], memory, *messages[index:]]}
 
-        if last_date == current_date:
-            # ── Same day: nothing to do ──────────────────────────────────────────
-            return {"messages": memory_removals} if memory_removals else None
-
-        # ── Midnight crossed: inject date-update reminder as a SystemMessage ──
-        last_human_idx = next((i for i in reversed(range(len(messages))) if _is_user_injection_target(messages[i])), None)
-        if last_human_idx is None:
-            return {"messages": memory_removals} if memory_removals else None
-
-        result_msgs = self._make_reminder_and_user_messages(messages[last_human_idx], self._build_date_update_reminder(), reminder_date=current_date)
-        logger.info("DynamicContextMiddleware: midnight crossing detected — injected date update before current turn")
-        return {"messages": [*memory_removals, *result_msgs]}
+        return {"messages": updates} if updates else None
 
     @override
     def before_agent(self, state, runtime: Runtime) -> dict | None:
@@ -598,7 +534,7 @@ class DynamicContextMiddleware(AgentMiddleware):
         # blip during deploy), the first request's cold tiktoken download can
         # block for tens of minutes (OS TCP timeout).  Time-box injection so
         # the request degrades gracefully (no new dynamic-context update)
-        # rather than hanging. Frozen context already in state remains active.
+        # rather than hanging. The last known snapshot remains available here.
         try:
             result = await asyncio.wait_for(
                 asyncio.to_thread(inject_with_policy),
@@ -633,11 +569,8 @@ class DynamicContextMiddleware(AgentMiddleware):
         if not isinstance(update_messages, list):
             return
         for message in update_messages:
-            if not isinstance(message, HumanMessage):
-                continue
-            message_id = str(message.id or "")
-            if message_id.endswith("__memory") and is_dynamic_context_reminder(message):
-                self._injected_memory_message_id = message_id
+            if _is_memory_message(message):
+                self._injected_memory_message_id = message.id
                 return
 
     def _effective_memory_message_for_request(self, messages: list, runtime: Runtime | None) -> HumanMessage | None:
@@ -648,22 +581,19 @@ class DynamicContextMiddleware(AgentMiddleware):
         before the run; the Gateway strips the reminder marker from untrusted
         input so a caller cannot replace a known checkpoint ID with forged
         provenance. With memory disabled (``memory_enabled=False``) no block
-        is ever effective: the opt-out removes this middleware's frozen
+        is ever effective: the opt-out removes this middleware's injected
         memory messages, and the run must not record a memory identity for
         one (upstream's ``_record_effective_memory`` gate, preserved here).
         """
-        if not self._memory_enabled:
+        if self._memory_injection_disabled():
             return None
         context = getattr(runtime, "context", None)
         raw_pre_existing_ids = context.get(CURRENT_RUN_PRE_EXISTING_MESSAGE_IDS_KEY) if isinstance(context, dict) else None
         pre_existing_ids = {str(message_id) for message_id in raw_pre_existing_ids if message_id} if isinstance(raw_pre_existing_ids, (frozenset, set, list, tuple)) else set()
         for message in messages:
-            if not isinstance(message, HumanMessage):
+            if not _is_memory_message(message) or not isinstance(message.content, str):
                 continue
-            message_id = str(message.id or "")
-            if not message_id.endswith("__memory") or not is_dynamic_context_reminder(message) or not isinstance(message.content, str):
-                continue
-            if message_id in pre_existing_ids or message_id == self._injected_memory_message_id:
+            if message.id in pre_existing_ids or message.id == self._injected_memory_message_id:
                 return message
         return None
 
@@ -732,7 +662,7 @@ class DynamicContextMiddleware(AgentMiddleware):
             return
 
         message = self._effective_memory_message_for_request(messages, runtime)
-        content_sha256 = hashlib.sha256(message.content.encode("utf-8")).hexdigest() if message is not None else None
+        content_sha256 = _memory_version(message.content) if message is not None else None
         project_context_revision = hashlib.sha256(project_block.encode("utf-8")).hexdigest() if project_block is not None else None
         project_shelf_revision = hashlib.sha256(documents_block.encode("utf-8")).hexdigest() if documents_block is not None else None
         if content_sha256 is None and project_context_revision is None and project_shelf_revision is None:

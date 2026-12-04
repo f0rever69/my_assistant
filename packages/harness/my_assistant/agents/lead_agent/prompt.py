@@ -811,8 +811,8 @@ def _get_memory_context(
     *,
     app_config: AppConfig | None = None,
     user_id: str | None = None,
-) -> str:
-    """Get memory context for injection into system prompt.
+) -> str | None:
+    """Get memory context for a separate model-facing data message.
 
     Args:
         agent_name: If provided, loads per-agent memory. If None, loads global memory.
@@ -822,7 +822,8 @@ def _get_memory_context(
             Gateway or standalone LangGraph Server identity.
 
     Returns:
-        Formatted memory context string wrapped in XML tags, or empty string if disabled.
+        Formatted memory context, an empty string if disabled or empty, or None
+        after a recoverable read failure.
     """
     from my_assistant.agents.memory import MemoryManagerError, MemoryReadError
 
@@ -862,7 +863,7 @@ def _get_memory_context(
         failure_policy = backend_config.get("failure_policy", {}) if isinstance(backend_config, dict) else {}
         if isinstance(exc, MemoryManagerError) and isinstance(failure_policy, dict) and failure_policy.get("read") == "fail_closed":
             raise
-        return ""
+        return None
 
 
 @lru_cache(maxsize=32)
@@ -1203,9 +1204,8 @@ def apply_prompt_template(
     memory_tool_section = _build_memory_tool_section(app_config=app_config, memory_enabled=memory_enabled)
 
     # Build and return the fully static system prompt.
-    # Memory and current date are injected per-turn via DynamicContextMiddleware
-    # as a <system-reminder> in the first HumanMessage, keeping this prompt
-    # identical across users and sessions for maximum prefix-cache reuse.
+    # DynamicContextMiddleware puts memory and date in separate messages,
+    # keeping the system prompt independent of changes to those blocks.
     return SYSTEM_PROMPT_TEMPLATE.format(
         agent_name=agent_name or "my_assistant",
         soul=get_agent_soul(agent_name, user_id=user_id),
